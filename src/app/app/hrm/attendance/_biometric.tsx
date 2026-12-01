@@ -3,12 +3,12 @@ import { and, count, desc, eq, isNull, ne } from "drizzle-orm";
 import { ActionButton, ActionForm, Input, SubmitButton } from "@/components/app/forms";
 import { Badge, Card, EmptyState, Stat, Table, Td, Th } from "@/components/app/ui";
 import { db, schema } from "@/db";
+import { deviceOnline } from "@/lib/biometric";
 import { timeAgo } from "@/lib/format";
 import { appOrigin } from "@/lib/url";
 import { addDevice, deleteDevice, importPunchesCsv, regenerateDeviceSecret, toggleDevice } from "../biometric-actions";
 
 const STATE_LABEL: Record<number, string> = { 0: "In", 1: "Out", 2: "Break out", 3: "Break in", 4: "OT in", 5: "OT out" };
-const ONLINE_MS = 10 * 60_000;
 
 const field = "w-full rounded-xl border border-line bg-paper/60 px-3 text-sm outline-none focus:border-ink";
 
@@ -29,7 +29,7 @@ export async function BiometricView({ orgId }: { orgId: number }) {
   ]);
   const host = new URL(origin);
   const port = host.port || (host.protocol === "https:" ? "443" : "80");
-  const online = devices.filter((d) => d.active && d.lastSeenAt && Date.now() - d.lastSeenAt.getTime() < ONLINE_MS).length;
+  const online = devices.filter((d) => deviceOnline(d.lastSeenAt, d.active)).length;
   const punchCounts = new Map<number, number>();
   if (devices.length) {
     const rows = await db
@@ -66,7 +66,7 @@ export async function BiometricView({ orgId }: { orgId: number }) {
                 </thead>
                 <tbody>
                   {devices.map((d) => {
-                    const isOnline = d.active && !!d.lastSeenAt && Date.now() - d.lastSeenAt.getTime() < ONLINE_MS;
+                    const isOnline = deviceOnline(d.lastSeenAt, d.active);
                     return (
                       <tr key={d.id} className={d.active ? "" : "opacity-50"}>
                         <Td>

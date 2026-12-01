@@ -214,3 +214,8 @@ export const admsAck = (count: number | null) => (count === null ? "OK" : `OK:${
 export function validSerial(sn: string | null | undefined): sn is string {
   return !!sn && /^[A-Za-z0-9._-]{3,64}$/.test(sn);
 }
+
+/** A device counts as online when it reported in within the last ten minutes. */
+export function deviceOnline(lastSeenAt: Date | null | undefined, active = true) {
+  return active && !!lastSeenAt && Date.now() - lastSeenAt.getTime() < 10 * 60_000;
+}

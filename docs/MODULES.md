@@ -55,6 +55,34 @@ Conventions: every table has `org_id` and every query filters by it. Every actio
   - my profile, check in/out today, my leave balances and requests (apply / cancel), my attendance this month, my payslips.
   - Requires the user to be linked to an employee record (matched by email automatically, or set by HR).
 
+### HRM completion — shifts, biometrics, surveys, OKRs
+**Data:** shifts, shift_assignments, attendance_devices, attendance_punches, surveys, survey_questions, survey_responses, survey_answers, survey_participation, objectives, key_results, key_result_checkins (+ `employees.biometric_id`, `employees.default_shift_id`, and shift/variance columns on `attendance`).
+
+- **Shifts & rosters** (`/app/hrm/shifts`, `/app/hrm/shifts/roster`; HRM tab *Shifts*):
+  - A shift has a name, start/end time, break minutes, grace minutes and colour. An end earlier than the start makes it **overnight** (ends next day).
+  - The **weekly roster** is an employees × days grid (Monday-start). Cells are a shift, *Day off*, or blank (= the employee's default shift on working days, nothing on weekends). **Save** stores drafts; **Publish** makes the week live; **Copy last week** replaces the week with last week's entries (as drafts). Only published entries affect attendance.
+  - Employees see their published roster (this + next week) in My space. A default shift and a **biometric ID** are set on the employee's Job tab.
+  - **Shift awareness:** every attendance write (manual register, self check-in/out, regularisation, biometric fold) stores the shift in force and `late`, `early`, `overtime` and `worked` minutes. Once check-in passes *start + grace*, the full lateness counts; leaving more than *grace* before the end is early leave; overtime starts 15 minutes past the end; worked = span − break. Overnight shifts work across midnight (a 22:00 shift checked in at 00:30 is 150 min late). Publishing a roster or editing a shift recalculates affected records.
+  - **Attendance → Report** (`view=report`): per-employee present/absent/leave, late, early-leave, overtime and worked hours for a date range and department, with CSV export (`/api/attendance/report?from=&to=&department=`).
+- **Biometric sync** (Attendance → *Biometric*):
+  - Register a device (name + serial number). An API key is generated and shown once (stored as a SHA-256 hash; regenerate any time).
+  - **ZKTeco / eSSL ADMS ("push SDK")** endpoints, outside the auth proxy: `GET|POST /iclock/cdata` and `GET /iclock/getrequest` (also `/iclock/devicecmd`, and `.aspx` aliases). The device is identified by its serial number (`SN`); unknown or disabled serials get a plain-text 404. `GET cdata` answers with the option block (`GET OPTION FROM: <SN>`, `ATTLOGStamp`, `Realtime=1`, …); `POST cdata?table=ATTLOG` parses tab-separated `PIN  YYYY-MM-DD HH:MM:SS  status  verify …` lines and replies `OK:<n>`; `getrequest` replies `OK`.
+  - **Generic JSON API:** `POST /api/attendance/punches` with `Authorization: Bearer <device API key>` and `{ "punches": [{ "pin", "timestamp", "status"? }] }`. Timestamps with an offset/`Z` are converted to the workspace timezone; bare times are workspace local time.
+  - **CSV import** on the Biometric view (`pin,timestamp` or `pin,date,time`).
+  - Punches are stored raw and de-duplicated per device + PIN + time; PINs without a matching employee are kept and linked when a biometric ID is assigned. Punches fold into daily attendance: first punch = check-in, last = check-out (a second scan within 2 minutes is a double-tap); early-morning punches after an overnight shift belong to that shift. Existing leave rows are never overwritten.
+  - The device list shows last-seen time/online status and recent punches. Device setup on a ZKTeco/eSSL terminal: *Menu → Comm. → Cloud Server Setting* → server address = your host name, port = 443 (or 80), HTTPS on only if the firmware supports it.
+  - ADMS has no authentication besides the serial number, so treat serials as semi-secret; use the JSON API (secret key) where possible.
+- **Surveys** (`/app/hrm/surveys`; employees answer at `/app/me/surveys/[id]`):
+  - Types **pulse**, **eNPS** and **custom**; questions are rating 1–5, eNPS 0–10, single choice or free text (one per line in the editor; blank uses the standard pulse / eNPS questions). Audience is everyone or selected departments; open/close dates; draft → open → closed.
+  - **Publish** emails every addressed employee individually (via `sendEmail`, once per survey). Employees see open surveys in My space.
+  - **Results:** response rate, per-question aggregates (rating distribution, choice counts, comments), eNPS (promoters 9–10 − detractors 0–6), and department splits.
+  - **Anonymity:** anonymous responses carry no employee id; who took part is kept separately (one answer per person) and cannot be joined to answers. Anonymous results stay hidden until **3** responses; department splits show only groups of 3+ (smaller teams merge into "Other"); comments are listed alphabetically without names or times.
+- **Goals & OKRs** (`/app/hrm/goals`, plan feature *performance*):
+  - Objectives at **company / department / individual** level, aligned to a higher-level parent, per cycle (`2026-H2`, `2026-Q4`, …). Key results have unit, start, target, current, owner, due date and a status (on track / at risk / off track).
+  - Progress = (current − start) / (target − start), clamped 0–100 (decreasing targets work). Objective progress = average of its key results, or of the objectives aligned beneath it when it has none.
+  - **Check-ins** record a new value, status and note (history kept). HR manages everything; employees check in on key results they own and create their own individual objectives.
+  - An employee's OKRs appear on their **performance review** page and in **My space**.
+
 ## 2. Payroll
 **Data:** payroll_runs, payslips (+ employees, attendance, leave from HRM).
 

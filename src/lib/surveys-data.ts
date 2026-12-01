@@ -164,7 +164,10 @@ export async function notifySurveyOpened(orgId: number, orgName: string, survey:
           }),
         ),
       );
-      for (const r of results) r.sent ? sent++ : failed++;
+      for (const r of results) {
+        if (r.sent) sent++;
+        else failed++;
+      }
     }
     return { sent, failed, skipped: people.length - targets.length };
   } catch (e) {
