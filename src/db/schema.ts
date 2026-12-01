@@ -554,9 +554,12 @@ export const vendors = sqliteTable(
     address: text("address"),
     /** ISO 4217 currency pre-selected on this vendor's bills (null = workspace currency). */
     defaultCurrency: text("default_currency"),
+    /** Secret token for the public vendor portal (/vendor/[token]); null = portal disabled. */
+    portalToken: text("portal_token"),
+    portalTokenAt: integer("portal_token_at", { mode: "timestamp" }),
     createdAt: createdAt(),
   },
-  (t) => [index("vendors_org").on(t.orgId)],
+  (t) => [index("vendors_org").on(t.orgId), uniqueIndex("vendors_portal_token").on(t.portalToken)],
 );
 
 export const INVOICE_STATUSES = ["draft", "sent", "partial", "paid", "void"] as const;
@@ -715,6 +718,7 @@ export const warehouses = sqliteTable(
 );
 
 export const UNITS = ["pcs", "box", "kg", "g", "l", "ml", "m", "hr"] as const;
+export const TRACKING_MODES = ["none", "batch", "serial"] as const;
 
 export const products = sqliteTable(
   "products",
@@ -733,6 +737,10 @@ export const products = sqliteTable(
     reorderQty: real("reorder_qty").notNull().default(0),
     preferredVendorId: integer("preferred_vendor_id").references(() => vendors.id, { onDelete: "set null" }),
     trackStock: integer("track_stock", { mode: "boolean" }).notNull().default(true),
+    /** Lot/serial traceability: none, per batch (with expiry) or per unit serial number. */
+    trackingMode: text("tracking_mode", { enum: TRACKING_MODES }).notNull().default("none"),
+    /** Default shelf life used to suggest expiry dates for batches created by production. */
+    shelfLifeDays: integer("shelf_life_days"),
     active: integer("active", { mode: "boolean" }).notNull().default(true),
     createdAt: createdAt(),
   },
@@ -755,7 +763,7 @@ export const stockLevels = sqliteTable(
   (t) => [uniqueIndex("stock_product_wh").on(t.productId, t.warehouseId)],
 );
 
-export const MOVEMENT_TYPES = ["opening", "receipt", "issue", "sale", "transfer_in", "transfer_out", "adjustment", "sale_return"] as const;
+export const MOVEMENT_TYPES = ["opening", "receipt", "issue", "sale", "transfer_in", "transfer_out", "adjustment", "sale_return", "production_in", "production_out"] as const;
 
 export const stockMovements = sqliteTable(
   "stock_movements",
@@ -804,6 +812,10 @@ export const purchaseOrders = sqliteTable(
     notes: text("notes"),
     receivedAt: integer("received_at", { mode: "timestamp" }),
     expenseId: integer("expense_id"),
+    /** Vendor portal responses. */
+    vendorAcknowledgedAt: integer("vendor_acknowledged_at", { mode: "timestamp" }),
+    vendorExpectedDate: text("vendor_expected_date"),
+    vendorNotes: text("vendor_notes"),
     createdAt: createdAt(),
   },
   (t) => [uniqueIndex("po_org_number").on(t.orgId, t.number)],
@@ -825,6 +837,13 @@ export const purchaseOrderLines = sqliteTable(
     taxRate: real("tax_rate").notNull().default(0),
     amount: money("amount"),
     taxAmount: money("tax_amount"),
+    /** Receiving details captured before a tracked product is received. */
+    batchNo: text("batch_no"),
+    mfgDate: text("mfg_date"),
+    expiryDate: text("expiry_date"),
+    /** Serial numbers, one per line. */
+    serials: text("serials"),
+    shippedQty: real("shipped_qty").notNull().default(0),
   },
   (t) => [index("po_lines_po").on(t.poId)],
 );
@@ -2155,4 +2174,237 @@ export const consolidationEliminations = sqliteTable(
     createdAt: createdAt(),
   },
   (t) => [index("consolidation_elim_group").on(t.groupId)],
+);
+
+// --- Inventory completion ---
+
+/** A lot of a batch-tracked product (unique per product within a workspace). */
+export const stockBatches = sqliteTable(
+  "stock_batches",
+  {
+    id: id(),
+    orgId: orgId(),
+    productId: integer("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    batchNo: text("batch_no").notNull(),
+    mfgDate: text("mfg_date"),
+    expiryDate: text("expiry_date"),
+    unitCost: money("unit_cost"),
+    /** Where the batch first came from (purchase_order, production_order, manual…). */
+    sourceType: text("source_type"),
+    sourceId: integer("source_id"),
+    receivedAt: integer("received_at", { mode: "timestamp" })
+      .notNull()
+      .default(sql`(unixepoch())`),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("batch_product_no").on(t.orgId, t.productId, t.batchNo), index("batch_expiry").on(t.orgId, t.expiryDate)],
+);
+
+/** Quantity of a batch held in a warehouse. */
+export const batchStock = sqliteTable(
+  "batch_stock",
+  {
+    id: id(),
+    orgId: orgId(),
+    batchId: integer("batch_id")
+      .notNull()
+      .references(() => stockBatches.id, { onDelete: "cascade" }),
+    productId: integer("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    warehouseId: integer("warehouse_id")
+      .notNull()
+      .references(() => warehouses.id, { onDelete: "cascade" }),
+    quantity: real("quantity").notNull().default(0),
+  },
+  (t) => [uniqueIndex("batch_stock_wh").on(t.batchId, t.warehouseId), index("batch_stock_product").on(t.productId)],
+);
+
+export const SERIAL_STATUSES = ["in_stock", "out"] as const;
+
+/** One row per unit of a serial-tracked product; serial numbers are unique per product within a workspace. */
+export const stockSerials = sqliteTable(
+  "stock_serials",
+  {
+    id: id(),
+    orgId: orgId(),
+    productId: integer("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    serialNo: text("serial_no").notNull(),
+    status: text("status", { enum: SERIAL_STATUSES }).notNull().default("in_stock"),
+    /** Current warehouse while in stock; null once it has left. */
+    warehouseId: integer("warehouse_id").references(() => warehouses.id, { onDelete: "set null" }),
+    unitCost: money("unit_cost"),
+    sourceType: text("source_type"),
+    sourceId: integer("source_id"),
+    receivedAt: integer("received_at", { mode: "timestamp" })
+      .notNull()
+      .default(sql`(unixepoch())`),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("serial_product_no").on(t.orgId, t.productId, t.serialNo), index("serial_stock").on(t.orgId, t.productId, t.status, t.warehouseId)],
+);
+
+/** Which batch / serial a stock movement touched (signed like the movement) — the basis of traceability. */
+export const stockAllocations = sqliteTable(
+  "stock_allocations",
+  {
+    id: id(),
+    orgId: orgId(),
+    movementId: integer("movement_id")
+      .notNull()
+      .references(() => stockMovements.id, { onDelete: "cascade" }),
+    productId: integer("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    warehouseId: integer("warehouse_id")
+      .notNull()
+      .references(() => warehouses.id, { onDelete: "cascade" }),
+    batchId: integer("batch_id").references(() => stockBatches.id, { onDelete: "cascade" }),
+    serialId: integer("serial_id").references(() => stockSerials.id, { onDelete: "cascade" }),
+    quantity: real("quantity").notNull(),
+  },
+  (t) => [index("alloc_movement").on(t.movementId), index("alloc_batch").on(t.batchId), index("alloc_serial").on(t.serialId)],
+);
+
+/** Bill of materials: what it takes to make `outputQty` of a finished product. */
+export const boms = sqliteTable(
+  "boms",
+  {
+    id: id(),
+    orgId: orgId(),
+    productId: integer("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    outputQty: real("output_qty").notNull().default(1),
+    /** Minor units per finished unit. */
+    labourCostPerUnit: money("labour_cost_per_unit"),
+    overheadCostPerUnit: money("overhead_cost_per_unit"),
+    active: integer("active", { mode: "boolean" }).notNull().default(true),
+    notes: text("notes"),
+    createdAt: createdAt(),
+  },
+  (t) => [index("boms_org_product").on(t.orgId, t.productId)],
+);
+
+export const bomLines = sqliteTable(
+  "bom_lines",
+  {
+    id: id(),
+    orgId: orgId(),
+    bomId: integer("bom_id")
+      .notNull()
+      .references(() => boms.id, { onDelete: "cascade" }),
+    componentId: integer("component_id")
+      .notNull()
+      .references(() => products.id),
+    /** Quantity needed for one run of the BOM (i.e. per `outputQty` finished units), before scrap. */
+    quantity: real("quantity").notNull(),
+    scrapPct: real("scrap_pct").notNull().default(0),
+  },
+  (t) => [index("bom_lines_bom").on(t.bomId)],
+);
+
+export const PRODUCTION_STATUSES = ["draft", "released", "completed", "cancelled"] as const;
+
+export const productionOrders = sqliteTable(
+  "production_orders",
+  {
+    id: id(),
+    orgId: orgId(),
+    number: text("number").notNull(), // MO-0001
+    bomId: integer("bom_id")
+      .notNull()
+      .references(() => boms.id),
+    productId: integer("product_id")
+      .notNull()
+      .references(() => products.id),
+    warehouseId: integer("warehouse_id")
+      .notNull()
+      .references(() => warehouses.id),
+    quantity: real("quantity").notNull(),
+    status: text("status", { enum: PRODUCTION_STATUSES }).notNull().default("draft"),
+    plannedDate: text("planned_date"),
+    note: text("note"),
+    /** Frozen at completion (minor units). */
+    materialCost: money("material_cost"),
+    labourCost: money("labour_cost"),
+    overheadCost: money("overhead_cost"),
+    totalCost: money("total_cost"),
+    unitCost: money("unit_cost"),
+    batchNo: text("batch_no"),
+    releasedAt: integer("released_at", { mode: "timestamp" }),
+    completedAt: integer("completed_at", { mode: "timestamp" }),
+    createdBy: integer("created_by"),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("mo_org_number").on(t.orgId, t.number), index("mo_org_status").on(t.orgId, t.status)],
+);
+
+/** Component requirements frozen when the order is released; consumption/cost filled in at completion. */
+export const productionOrderLines = sqliteTable(
+  "production_order_lines",
+  {
+    id: id(),
+    orgId: orgId(),
+    orderId: integer("order_id")
+      .notNull()
+      .references(() => productionOrders.id, { onDelete: "cascade" }),
+    componentId: integer("component_id")
+      .notNull()
+      .references(() => products.id),
+    requiredQty: real("required_qty").notNull(),
+    consumedQty: real("consumed_qty").notNull().default(0),
+    unitCost: money("unit_cost"),
+    cost: money("cost"),
+  },
+  (t) => [index("mo_lines_order").on(t.orderId)],
+);
+
+/** Shipments a vendor reported through the portal. */
+export const poShipments = sqliteTable(
+  "po_shipments",
+  {
+    id: id(),
+    orgId: orgId(),
+    poId: integer("po_id")
+      .notNull()
+      .references(() => purchaseOrders.id, { onDelete: "cascade" }),
+    vendorId: integer("vendor_id")
+      .notNull()
+      .references(() => vendors.id, { onDelete: "cascade" }),
+    carrier: text("carrier"),
+    trackingNo: text("tracking_no"),
+    shippedOn: text("shipped_on").notNull(),
+    /** JSON: [{ lineId, quantity }] */
+    items: text("items").notNull().default("[]"),
+    note: text("note"),
+    createdAt: createdAt(),
+  },
+  (t) => [index("po_shipments_po").on(t.poId)],
+);
+
+export const VENDOR_EVENT_KINDS = ["acknowledged", "delivery_date", "note", "shipped", "link_emailed"] as const;
+
+/** Audit trail of vendor portal activity shown on the PO page. */
+export const vendorPortalEvents = sqliteTable(
+  "vendor_portal_events",
+  {
+    id: id(),
+    orgId: orgId(),
+    poId: integer("po_id")
+      .notNull()
+      .references(() => purchaseOrders.id, { onDelete: "cascade" }),
+    vendorId: integer("vendor_id")
+      .notNull()
+      .references(() => vendors.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: VENDOR_EVENT_KINDS }).notNull(),
+    message: text("message").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [index("vendor_events_po").on(t.poId)],
 );

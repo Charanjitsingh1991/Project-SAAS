@@ -1,5 +1,5 @@
-import { ActionForm, Input, Select, SubmitButton } from "@/components/app/forms";
-import { UNITS } from "@/db/schema";
+import { ActionForm, Input, Select, SubmitButton, Textarea } from "@/components/app/forms";
+import { TRACKING_MODES, UNITS } from "@/db/schema";
 import { fromMinor } from "@/lib/format";
 import { createProduct, updateProduct } from "../actions";
 import type { InventoryTax } from "./tax";
@@ -19,8 +19,12 @@ export type ProductFormValues = {
   reorderQty: number;
   preferredVendorId: number | null;
   trackStock: boolean;
+  trackingMode: (typeof TRACKING_MODES)[number];
+  shelfLifeDays: number | null;
   active: boolean;
 };
+
+const TRACKING_LABELS = { none: "None", batch: "Batch / lot (expiry)", serial: "Serial number (per unit)" } as const;
 
 const check = "size-4 rounded border-line accent-ink";
 
@@ -72,6 +76,13 @@ export function ProductForm({
           options={vendors.map((v) => ({ value: v.id, label: v.name }))}
           defaultValue={product?.preferredVendorId ?? ""}
         />
+        <Select
+          label="Tracking"
+          name="trackingMode"
+          options={TRACKING_MODES.map((m) => ({ value: m, label: TRACKING_LABELS[m] }))}
+          defaultValue={product?.trackingMode ?? "none"}
+        />
+        <Input label="Shelf life (days, batch products)" name="shelfLifeDays" inputMode="numeric" defaultValue={product?.shelfLifeDays ?? ""} placeholder="e.g. 180" />
         {!editing && warehouses && (
           <>
             <Input label="Opening stock (optional)" name="openingQty" inputMode="decimal" placeholder="0" />
@@ -79,6 +90,19 @@ export function ProductForm({
           </>
         )}
       </div>
+      {!editing && (
+        <details className="rounded-xl border border-line px-4 py-3 text-sm">
+          <summary className="cursor-pointer font-medium">Opening stock batch / serial details (tracked products)</summary>
+          <div className="mt-3 grid gap-4 sm:grid-cols-3">
+            <Input label="Batch number" name="batchNo" placeholder="Auto if blank" />
+            <Input label="Manufactured" name="mfgDate" type="date" />
+            <Input label="Expiry" name="expiryDate" type="date" />
+          </div>
+          <div className="mt-3">
+            <Textarea label="Serial numbers (one per line — required for serial products)" name="serials" rows={3} />
+          </div>
+        </details>
+      )}
       <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
         <label className="flex items-center gap-2">
           <input type="checkbox" name="trackStock" defaultChecked={product?.trackStock ?? true} className={check} /> Track stock

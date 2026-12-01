@@ -1,10 +1,11 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { Upload } from "lucide-react";
+import { redirect } from "next/navigation";
+import { ScanLine, Upload } from "lucide-react";
 import { Card, EmptyState, PageHeader, StatusBadge, Table, Td, Th } from "@/components/app/ui";
 import { formatMoney } from "@/lib/format";
 import { fmtQty, isLowStock, marginPct } from "@/lib/inventory";
-import { getProductsWithStock, getVendors, getWarehouses } from "@/lib/inventory-data";
+import { findProductByCode, getProductsWithStock, getVendors, getWarehouses } from "@/lib/inventory-data";
 import { packFor, requireWorkspace } from "@/lib/tenancy";
 import { ExportLink, Qty, filterInput } from "../_components/parts";
 import { ProductForm } from "../_components/product-form";
@@ -13,9 +14,15 @@ import { INVENTORY_TABS } from "../tabs";
 
 export const metadata: Metadata = { title: "Products" };
 
-export default async function ProductsPage({ searchParams }: { searchParams: Promise<{ q?: string; category?: string; status?: string }> }) {
+export default async function ProductsPage({ searchParams }: { searchParams: Promise<{ q?: string; category?: string; status?: string; scan?: string }> }) {
   const ws = await requireWorkspace({ module: "inventory" });
   const sp = await searchParams;
+  // Scanner input: an exact barcode / SKU match opens the product.
+  const scanned = (sp.scan ?? "").trim();
+  if (scanned) {
+    const hit = await findProductByCode(ws.org.id, scanned);
+    if (hit) redirect(`/app/inventory/products/${hit.id}`);
+  }
   const q = (sp.q ?? "").trim().toLowerCase();
   const category = sp.category ?? "";
   const status = sp.status === "inactive" || sp.status === "all" ? sp.status : "active";
@@ -40,6 +47,18 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
           <ExportLink href="/api/export/products" />
         </div>
       } />
+
+      <form className="mb-3">
+        <label className="flex max-w-md items-center gap-2 rounded-full border border-line bg-paper/60 px-4 focus-within:border-ink">
+          <ScanLine className="size-4 text-ink-mute" aria-hidden />
+          <input name="scan" autoFocus autoComplete="off" placeholder="Scan a barcode or SKU, then Enter" aria-label="Scan barcode or SKU" className="h-10 w-full bg-transparent text-sm outline-none" />
+        </label>
+        {scanned && (
+          <p role="alert" className="mt-2 px-2 text-sm text-signal">
+            No product with barcode or SKU “{scanned}”.
+          </p>
+        )}
+      </form>
 
       <form className="mb-5 flex flex-wrap gap-2">
         <input name="q" defaultValue={sp.q ?? ""} placeholder="Search name, SKU or barcode" className={`${filterInput} w-72 max-w-full`} />
@@ -88,6 +107,7 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
                         {p.name}
                       </Link>
                       {!p.active && <span className="ml-2"><StatusBadge value="inactive" /></span>}
+                      {p.trackingMode !== "none" && <span className="ml-2 rounded-full bg-paper-2 px-2 py-0.5 text-[10px] tracking-wide uppercase text-ink-soft">{p.trackingMode}</span>}
                     </Td>
                     <Td className="text-ink-soft">{p.category ?? "—"}</Td>
                     <Td className="text-right">
