@@ -113,8 +113,8 @@ export default async function InvoicesPage({ searchParams }: PageProps<"/app/fin
                     <Td className="whitespace-nowrap">{formatDate(i.issueDate)}</Td>
                     <Td className="whitespace-nowrap">{formatDate(i.dueDate)}</Td>
                     <Td className={cn("text-right tabular-nums", late > 0 && "font-medium text-signal")}>{late > 0 ? late : "—"}</Td>
-                    <Td className="text-right tabular-nums">{formatMoney(i.total, cur)}</Td>
-                    <Td className="text-right tabular-nums">{i.status === "void" ? "—" : formatMoney(i.total - i.amountPaid - i.amountCredited, cur)}</Td>
+                    <Td className="text-right tabular-nums">{formatMoney(i.total, i.currency ?? cur)}</Td>
+                    <Td className="text-right tabular-nums">{i.status === "void" ? "—" : formatMoney(i.total - i.amountPaid - i.amountCredited, i.currency ?? cur)}</Td>
                     <Td>
                       <StatusBadge value={i.display} />
                     </Td>

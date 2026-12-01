@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { PageHeader } from "@/components/app/ui";
 import { addDaysYmd, todayYmd } from "@/lib/format";
+import { lastRates } from "@/lib/fx-data";
 import { requireWorkspace } from "@/lib/tenancy";
 import { saveInvoice } from "../../actions";
 import { InvoiceForm } from "../../_components/invoice-form";
@@ -11,7 +12,7 @@ export const metadata: Metadata = { title: "New invoice" };
 
 export default async function NewInvoicePage() {
   const ws = await requireWorkspace({ module: "finance" });
-  const { customers, products } = await invoiceFormOptions(ws.org.id);
+  const [{ customers, products }, rates] = await Promise.all([invoiceFormOptions(ws.org.id), lastRates(ws.org.id)]);
   const today = todayYmd();
 
   return (
@@ -23,6 +24,7 @@ export default async function NewInvoicePage() {
         products={products}
         currency={ws.org.currency}
         country={ws.org.country}
+        lastRates={rates}
         cancelHref="/app/finance/invoices"
         values={{
           companyId: null,

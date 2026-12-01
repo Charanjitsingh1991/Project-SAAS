@@ -139,7 +139,7 @@ Conventions: every table has `org_id` and every query filters by it. Every actio
   - −20 if stuck in its stage for more than 21 days.
 
 ## 4. Finance & Accounting
-**Data:** accounts (chart), journal_entries, journal_lines, invoices, invoice_lines, payments, expenses, vendors.
+**Data:** accounts (chart), journal_entries, journal_lines, invoices, invoice_lines, payments, expenses, vendors, fx_rates, fx_revaluations, einvoice_settings, consolidation_groups, consolidation_eliminations.
 
 - **Chart of accounts:** seeded per workspace (Bank, AR, Inventory, GST Input, AP, GST Payable, PF/ESI payable, TDS payable, PT payable, Equity, Sales, Other income, COGS, Salaries, Employer contributions, and expense categories). Custom accounts can be added.
 - **Invoices:**
@@ -165,7 +165,20 @@ Conventions: every table has `org_id` and every query filters by it. Every actio
   - **Receivables aging:** current, 1–30, 31–60, 61–90, 90+ by customer.
   - **GST summary:** output tax − input credit = net payable, by month.
   - **Cash flow:** bank account movement.
+  - **Payables aging** (unpaid bills by due date) and **FX gain / loss** (realized FX by settlement, plus unrealized from revaluations).
 - **Manual journal entry** (balanced lines) for adjustments.
+- **Multi-currency** (`src/lib/fx.ts`, `fx-data.ts`; Finance → Currencies):
+  - The workspace currency (`org.currency`) is the base/functional currency. Invoices, credit notes, bills/expenses and payments can be in USD, EUR, GBP, AED, INR, SAR, QAR, OMR, KWD, BHD, SGD, AUD, CAD or JPY. Minor units follow ISO 4217 (JPY 0, KWD/BHD/OMR 3, rest 2).
+  - Each foreign document stores its currency and an exchange rate (1 unit of document currency = rate units of base), entered by the user and pre-filled with the last rate used for that currency (`fx_rates`). Base documents are stored with no currency and rate 1.
+  - Document amounts stay in the document currency; the ledger always posts in base, converting subtotal and tax once at the document rate so journals balance. Base amounts are kept on the document (`base_*` columns) for reports.
+  - Payments and bill payments carry their own rate. AR/AP is cleared at the carrying (booked) amount and the difference to the cash moved posts to **Realized FX gain / loss** (accounts `4950` / `6950`). The last payment or credit note on an invoice clears any base rounding so a settled invoice leaves exactly zero on AR.
+  - **Period-end revaluation** values open foreign receivables/payables at closing rates entered per currency, posts unrealized FX (`4960` / `6960`) on the chosen date and auto-reverses it the next day, so later settlements still clear the original carrying amount. It can be undone.
+  - Invoice view/print shows the document currency (with the base total and rate); customer statements show the document amount per row with base balances and per-currency closing balances; receivables/payables aging shows document currency per line and base totals; GST/VAT returns and every ledger report use base amounts. Customers and vendors can have a default currency.
+- **Group consolidation** (Finance → Group, `src/lib/consolidation.ts`): for a user who is owner/admin in two or more workspaces (other workspaces are never included). Pick workspaces, a presentation currency and a period; P&L is translated at an entered average rate, balance sheet at an entered closing rate (equity and opening retained earnings at an optional historical rate), and the difference is a *Currency translation reserve* line. Per-entity columns, a manual intercompany **Eliminations** column (balanced entries, per period) and the consolidated total, for P&L, balance sheet and trial balance, with CSV export.
+- **E-invoicing exports** (Finance → E-invoicing; export and storage only, no live submission):
+  - **India (NIC IRP, schema 1.1):** JSON per invoice or in bulk for a date range (B2B, SEZ and export supply types) with validation of GSTIN, state codes, PIN, HSN/SAC and rates. After uploading to the IRP, the IRN, Ack No., Ack date and signed QR are stored on the invoice (cross-checked against the QR contents) and the QR prints on the invoice. HSN/SAC is entered per invoice line.
+  - **UAE (PINT AE):** UBL 2.1 XML per invoice (`urn:peppol:pint:billing-1@ae-1`) with validation of TRN, seller/buyer data, emirate codes and AED amounts; the ASP reference is stored on the invoice. Direct submission needs GSP/ASP credentials, which are not configured.
+  - Seller details the workspace record lacks (legal name, address, PIN, legal registration, IBAN) are kept per workspace in `einvoice_settings`.
 
 ## 5. Inventory & Purchasing
 **Data:** warehouses, products, stock_levels, stock_movements, vendors, purchase_orders, purchase_order_lines.

@@ -3,6 +3,7 @@ import { notFound, redirect } from "next/navigation";
 import { and, asc, eq } from "drizzle-orm";
 import { PageHeader } from "@/components/app/ui";
 import { db, schema } from "@/db";
+import { lastRates } from "@/lib/fx-data";
 import { fromMinor } from "@/lib/money";
 import { requireWorkspace } from "@/lib/tenancy";
 import { saveInvoice } from "../../../actions";
@@ -20,9 +21,10 @@ export default async function EditInvoicePage({ params }: PageProps<"/app/financ
   if (!inv) notFound();
   if (inv.status !== "draft") redirect(`/app/finance/invoices/${inv.id}`);
 
-  const [lines, { customers, products }] = await Promise.all([
+  const [lines, { customers, products }, rates] = await Promise.all([
     db.select().from(schema.invoiceLines).where(eq(schema.invoiceLines.invoiceId, inv.id)).orderBy(asc(schema.invoiceLines.sortOrder)),
     invoiceFormOptions(ws.org.id),
+    lastRates(ws.org.id),
   ]);
 
   return (
@@ -34,6 +36,7 @@ export default async function EditInvoicePage({ params }: PageProps<"/app/financ
         products={products}
         currency={ws.org.currency}
         country={ws.org.country}
+        lastRates={rates}
         cancelHref={`/app/finance/invoices/${inv.id}`}
         values={{
           id: inv.id,
@@ -42,11 +45,16 @@ export default async function EditInvoicePage({ params }: PageProps<"/app/financ
           customerEmail: inv.customerEmail ?? "",
           customerGstin: inv.customerGstin ?? "",
           billingAddress: inv.billingAddress ?? "",
+          customerCity: inv.customerCity ?? "",
+          customerPincode: inv.customerPincode ?? "",
+          customerCountry: inv.customerCountry ?? ws.org.country,
+          currency: inv.currency ?? ws.org.currency,
+          exchangeRate: inv.currency ? String(inv.exchangeRate) : "",
           placeOfSupply: inv.placeOfSupply ?? "",
           issueDate: inv.issueDate,
           dueDate: inv.dueDate,
           notes: inv.notes ?? "",
-          lines: lines.map((l) => ({ productId: l.productId, description: l.description, quantity: l.quantity, unitPrice: fromMinor(l.unitPrice), taxRate: l.taxRate, taxCode: l.taxCode })),
+          lines: lines.map((l) => ({ productId: l.productId, description: l.description, quantity: l.quantity, unitPrice: fromMinor(l.unitPrice, inv.currency ?? ws.org.currency), taxRate: l.taxRate, taxCode: l.taxCode, hsnCode: l.hsnCode })),
         }}
       />
     </>

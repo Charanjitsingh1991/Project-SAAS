@@ -167,9 +167,13 @@ export type AgingInvoice = {
   number: string;
   customerName: string;
   dueDate: string;
+  /** Open balance in the workspace (base) currency: the receivable's carrying amount. */
   balance: number;
   daysOverdue: number;
   bucket: AgingBucket;
+  /** Document currency when foreign (null = base) with the open amount in that currency. */
+  currency: string | null;
+  docBalance: number;
 };
 
 export async function receivables(orgId: number, today: string) {
@@ -179,6 +183,9 @@ export async function receivables(orgId: number, today: string) {
     .where(and(eq(schema.invoices.orgId, orgId), inArray(schema.invoices.status, ["sent", "partial"])))
     .orderBy(asc(schema.invoices.dueDate));
   const credited = new Map<number, number>();
+  const foreignIds = rows.filter((r) => r.currency).map((r) => r.id);
+  const arPaid = new Map<number, number>();
+  const arCredited = new Map<number, number>();
   if (rows.length) {
     const cn = await db
       .select({ invoiceId: schema.creditNotes.invoiceId, total: sql<number>`coalesce(sum(${schema.creditNotes.total}), 0)` })
@@ -187,13 +194,22 @@ export async function receivables(orgId: number, today: string) {
       .groupBy(schema.creditNotes.invoiceId);
     for (const c of cn) if (c.invoiceId != null) credited.set(c.invoiceId, Number(c.total));
   }
+  if (foreignIds.length) {
+    const [pays, notes] = await Promise.all([
+      db.select({ invoiceId: schema.payments.invoiceId, ar: schema.payments.arBase, amount: schema.payments.amount }).from(schema.payments).where(and(eq(schema.payments.orgId, orgId), inArray(schema.payments.invoiceId, foreignIds))),
+      db.select({ invoiceId: schema.creditNotes.invoiceId, ar: schema.creditNotes.arBase, total: schema.creditNotes.total }).from(schema.creditNotes).where(and(eq(schema.creditNotes.orgId, orgId), inArray(schema.creditNotes.invoiceId, foreignIds))),
+    ]);
+    for (const p of pays) arPaid.set(p.invoiceId, (arPaid.get(p.invoiceId) ?? 0) + (p.ar ?? p.amount));
+    for (const n of notes) arCredited.set(n.invoiceId, (arCredited.get(n.invoiceId) ?? 0) + (n.ar ?? n.total));
+  }
   const invoices: AgingInvoice[] = rows
     .map((i) => {
       const daysOverdue = daysBetween(i.dueDate, today);
-      const balance = i.total - i.amountPaid - (credited.get(i.id) ?? 0);
-      return { id: i.id, number: i.number, customerName: i.customerName, dueDate: i.dueDate, balance, daysOverdue, bucket: agingBucket(daysOverdue) };
+      const docBalance = i.total - i.amountPaid - (credited.get(i.id) ?? 0);
+      const balance = i.currency ? (i.baseTotal ?? i.total) - (arPaid.get(i.id) ?? 0) - (arCredited.get(i.id) ?? 0) : docBalance;
+      return { id: i.id, number: i.number, customerName: i.customerName, dueDate: i.dueDate, balance, daysOverdue, bucket: agingBucket(daysOverdue), currency: i.currency, docBalance };
     })
-    .filter((i) => i.balance > 0);
+    .filter((i) => i.docBalance > 0);
   const empty = () => Object.fromEntries(AGING_BUCKETS.map((b) => [b, 0])) as Record<AgingBucket, number>;
   const totals = empty();
   const byCustomer = new Map<string, { customer: string; buckets: Record<AgingBucket, number>; total: number }>();
@@ -213,6 +229,49 @@ export async function receivables(orgId: number, today: string) {
     overdueCount: overdue.length,
     customers: [...byCustomer.values()].sort((a, b) => b.total - a.total),
   };
+}
+
+/* ───────────── Payables aging ───────────── */
+
+export type AgingBill = {
+  id: number;
+  description: string;
+  vendorName: string;
+  dueDate: string;
+  /** Carrying amount in the workspace (base) currency. */
+  balance: number;
+  daysOverdue: number;
+  bucket: AgingBucket;
+  currency: string | null;
+  docBalance: number;
+};
+
+/** Unpaid bills aged by due date: base carrying amounts for totals, document currency per line. */
+export async function payables(orgId: number, today: string) {
+  const rows = await db
+    .select({ e: schema.expenses, vendor: schema.vendors.name })
+    .from(schema.expenses)
+    .leftJoin(schema.vendors, eq(schema.expenses.vendorId, schema.vendors.id))
+    .where(and(eq(schema.expenses.orgId, orgId), eq(schema.expenses.status, "unpaid")))
+    .orderBy(asc(schema.expenses.dueDate), asc(schema.expenses.id));
+  const bills: AgingBill[] = rows.map(({ e, vendor }) => {
+    const dueDate = e.dueDate ?? e.date;
+    const daysOverdue = daysBetween(dueDate, today);
+    return {
+      id: e.id,
+      description: e.description,
+      vendorName: vendor ?? "—",
+      dueDate,
+      balance: e.baseTotal ?? e.total,
+      daysOverdue,
+      bucket: agingBucket(daysOverdue),
+      currency: e.currency,
+      docBalance: e.total,
+    };
+  });
+  const totals = Object.fromEntries(AGING_BUCKETS.map((b) => [b, 0])) as Record<AgingBucket, number>;
+  for (const b of bills) totals[b.bucket] += b.balance;
+  return { bills, totals, total: bills.reduce((s, b) => s + b.balance, 0), overdueAmount: bills.filter((b) => b.daysOverdue > 0).reduce((s, b) => s + b.balance, 0) };
 }
 
 /* ───────────── GST summary ───────────── */
@@ -296,7 +355,7 @@ export async function dashboard(orgId: number, today: string, fyStartMonth = 4) 
     accountBalances(orgId, { from: fyStart, to: fyEnd }),
     accountBalances(orgId),
     db
-      .select({ s: sql<number>`coalesce(sum(${schema.payments.amount}), 0)` })
+      .select({ s: sql<number>`coalesce(sum(coalesce(${schema.payments.baseAmount}, ${schema.payments.amount})), 0)` })
       .from(schema.payments)
       .where(and(eq(schema.payments.orgId, orgId), gte(schema.payments.date, monthStart))),
     db.select().from(schema.invoices).where(eq(schema.invoices.orgId, orgId)).orderBy(desc(schema.invoices.issueDate), desc(schema.invoices.id)).limit(8),

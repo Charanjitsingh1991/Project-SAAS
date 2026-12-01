@@ -24,6 +24,8 @@ export const DEFAULT_ACCOUNTS: AccountDef[] = [
   { code: "4000", name: "Sales", type: "income", key: "sales" },
   { code: "4050", name: "Sales returns & credit notes", type: "income", key: "sales_returns" },
   { code: "4900", name: "Other income", type: "income", key: "other_income" },
+  { code: "4950", name: "Realized FX gain", type: "income", key: "fx_gain" },
+  { code: "4960", name: "Unrealized FX gain (revaluation)", type: "income", key: "fx_unrealized_gain" },
   { code: "5000", name: "Cost of goods sold", type: "expense", key: "cogs" },
   { code: "5100", name: "Stock adjustments & write-offs", type: "expense", key: "stock_adjustments" },
   { code: "6000", name: "Salaries & wages", type: "expense", key: "salaries" },
@@ -39,6 +41,8 @@ export const DEFAULT_ACCOUNTS: AccountDef[] = [
   { code: "6800", name: "Repairs & maintenance", type: "expense", key: "maintenance" },
   { code: "6850", name: "Staff welfare & meals", type: "expense", key: "staff_welfare" },
   { code: "6900", name: "Other expenses", type: "expense", key: "other_expense" },
+  { code: "6950", name: "Realized FX loss", type: "expense", key: "fx_loss" },
+  { code: "6960", name: "Unrealized FX loss (revaluation)", type: "expense", key: "fx_unrealized_loss" },
 ];
 
 /** Accounts for a country with localised names. */

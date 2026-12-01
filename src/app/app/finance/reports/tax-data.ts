@@ -1,6 +1,7 @@
 import "server-only";
 import { and, eq, gte, inArray, lte } from "drizzle-orm";
 import { db, schema } from "@/db";
+import { baseLines } from "@/lib/fx";
 import type { ReturnDoc, TaxReturnInput } from "@/lib/tax-return";
 
 type LineRow = { parent: number; taxCode: string | null; taxRate: number; amount: number; taxAmount: number };
@@ -15,20 +16,42 @@ function group(rows: LineRow[]) {
   return m;
 }
 
-/** Sent/partial/paid invoices issued in the period, credit notes dated in the period, and expenses/bills dated in the period. */
-export async function loadTaxReturnInput(orgId: number, orgRegion: string | null, from: string, to: string) {
+/**
+ * Sent/partial/paid invoices issued in the period, credit notes dated in the period, and expenses/bills dated in the
+ * period. Tax returns are always in the workspace (base) currency: foreign documents are converted at their own rate.
+ */
+export async function loadTaxReturnInput(orgId: number, orgRegion: string | null, from: string, to: string, baseCurrency: string) {
   const [invs, notes, expenses] = await Promise.all([
     db
-      .select({ id: schema.invoices.id, placeOfSupply: schema.invoices.placeOfSupply })
+      .select({
+        id: schema.invoices.id,
+        placeOfSupply: schema.invoices.placeOfSupply,
+        currency: schema.invoices.currency,
+        rate: schema.invoices.exchangeRate,
+        baseSubtotal: schema.invoices.baseSubtotal,
+        baseTaxTotal: schema.invoices.baseTaxTotal,
+      })
       .from(schema.invoices)
       .where(and(eq(schema.invoices.orgId, orgId), inArray(schema.invoices.status, ["sent", "partial", "paid"]), gte(schema.invoices.issueDate, from), lte(schema.invoices.issueDate, to))),
     db
-      .select({ id: schema.creditNotes.id, placeOfSupply: schema.invoices.placeOfSupply })
+      .select({
+        id: schema.creditNotes.id,
+        placeOfSupply: schema.invoices.placeOfSupply,
+        currency: schema.creditNotes.currency,
+        rate: schema.creditNotes.exchangeRate,
+        baseSubtotal: schema.creditNotes.baseSubtotal,
+        baseTaxTotal: schema.creditNotes.baseTaxTotal,
+      })
       .from(schema.creditNotes)
       .innerJoin(schema.invoices, eq(schema.creditNotes.invoiceId, schema.invoices.id))
       .where(and(eq(schema.creditNotes.orgId, orgId), gte(schema.creditNotes.date, from), lte(schema.creditNotes.date, to))),
     db
-      .select({ amount: schema.expenses.amount, taxAmount: schema.expenses.taxAmount })
+      .select({
+        amount: schema.expenses.amount,
+        taxAmount: schema.expenses.taxAmount,
+        baseAmount: schema.expenses.baseAmount,
+        baseTaxAmount: schema.expenses.baseTaxAmount,
+      })
       .from(schema.expenses)
       .where(and(eq(schema.expenses.orgId, orgId), gte(schema.expenses.date, from), lte(schema.expenses.date, to))),
   ]);
@@ -48,11 +71,16 @@ export async function loadTaxReturnInput(orgId: number, orgRegion: string | null
   ]);
   const il = group(invLines);
   const nl = group(noteLines);
+  const toBase = (d: { id: number; placeOfSupply: string | null; currency: string | null; rate: number; baseSubtotal: number | null; baseTaxTotal: number | null }, lines: ReturnDoc["lines"]): ReturnDoc => {
+    if (!d.currency) return { placeOfSupply: d.placeOfSupply, lines };
+    const target = { subtotal: d.baseSubtotal ?? 0, taxTotal: d.baseTaxTotal ?? 0 };
+    return { placeOfSupply: d.placeOfSupply, lines: baseLines(lines, d.currency, baseCurrency, d.rate, target) };
+  };
   const input: TaxReturnInput = {
     orgRegion,
-    invoices: invs.map((i) => ({ placeOfSupply: i.placeOfSupply, lines: il.get(i.id) ?? [] })),
-    creditNotes: notes.map((n) => ({ placeOfSupply: n.placeOfSupply, lines: nl.get(n.id) ?? [] })),
-    expenses,
+    invoices: invs.map((i) => toBase(i, il.get(i.id) ?? [])),
+    creditNotes: notes.map((n) => toBase(n, nl.get(n.id) ?? [])),
+    expenses: expenses.map((e) => ({ amount: e.baseAmount ?? e.amount, taxAmount: e.baseTaxAmount ?? e.taxAmount })),
   };
   return { input, counts: { invoices: invs.length, creditNotes: notes.length, expenses: expenses.length } };
 }
