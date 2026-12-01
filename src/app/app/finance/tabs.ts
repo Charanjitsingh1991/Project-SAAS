@@ -1,4 +1,17 @@
-export type FinanceTab = "overview" | "invoices" | "credit-notes" | "statements" | "recurring" | "expenses" | "bank" | "reports" | "accounts" | "journal";
+export type FinanceTab =
+  | "overview"
+  | "invoices"
+  | "credit-notes"
+  | "statements"
+  | "recurring"
+  | "expenses"
+  | "bank"
+  | "reports"
+  | "accounts"
+  | "journal"
+  | "currencies"
+  | "einvoice"
+  | "consolidation";
 
 export const FINANCE_TABS = (active: FinanceTab) => [
   { href: "/app/finance", label: "Overview", active: active === "overview" },
@@ -11,4 +24,7 @@ export const FINANCE_TABS = (active: FinanceTab) => [
   { href: "/app/finance/reports", label: "Reports", active: active === "reports" },
   { href: "/app/finance/accounts", label: "Accounts", active: active === "accounts" },
   { href: "/app/finance/journal", label: "Journal", active: active === "journal" },
+  { href: "/app/finance/currencies", label: "Currencies", active: active === "currencies" },
+  { href: "/app/finance/einvoice", label: "E-invoicing", active: active === "einvoice" },
+  { href: "/app/finance/consolidation", label: "Group", active: active === "consolidation" },
 ];

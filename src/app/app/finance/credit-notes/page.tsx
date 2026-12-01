@@ -19,8 +19,9 @@ export default async function CreditNotesPage() {
     .innerJoin(schema.invoices, eq(schema.creditNotes.invoiceId, schema.invoices.id))
     .where(eq(schema.creditNotes.orgId, ws.org.id))
     .orderBy(desc(schema.creditNotes.date), desc(schema.creditNotes.id));
-  const total = rows.reduce((s, r) => s + r.n.total, 0);
-  const taxTotal = rows.reduce((s, r) => s + r.n.taxTotal, 0);
+  // Totals are in the workspace currency (foreign notes at their invoice rate).
+  const total = rows.reduce((s, r) => s + (r.n.baseTotal ?? r.n.total), 0);
+  const taxTotal = rows.reduce((s, r) => s + (r.n.baseTaxTotal ?? r.n.taxTotal), 0);
 
   return (
     <>
@@ -70,9 +71,9 @@ export default async function CreditNotesPage() {
                     {n.reason}
                     {n.restock ? " · restocked" : ""}
                   </Td>
-                  <Td className="text-right tabular-nums">{formatMoney(n.subtotal, cur)}</Td>
-                  <Td className="text-right tabular-nums">{formatMoney(n.taxTotal, cur)}</Td>
-                  <Td className="text-right font-medium tabular-nums">{formatMoney(n.total, cur)}</Td>
+                  <Td className="text-right tabular-nums">{formatMoney(n.subtotal, n.currency ?? cur)}</Td>
+                  <Td className="text-right tabular-nums">{formatMoney(n.taxTotal, n.currency ?? cur)}</Td>
+                  <Td className="text-right font-medium tabular-nums">{formatMoney(n.total, n.currency ?? cur)}</Td>
                 </tr>
               ))}
             </tbody>

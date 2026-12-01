@@ -8,6 +8,7 @@ import { ctxOf, logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/definitions";
 import { YMD } from "@/lib/finance-utils";
 import { formObject } from "@/lib/format";
+import { parseRate } from "@/lib/fx";
 import { formatMoney, toMinor } from "@/lib/money";
 import { issueCreditNote, refundCustomer } from "@/lib/posting";
 import { requireWorkspace } from "@/lib/tenancy";
@@ -43,25 +44,31 @@ export async function issueCreditNoteAction(_: FormState, fd: FormData): Promise
   return { ok: true, message: `Credit note ${res.number} issued and posted to the ledger.` };
 }
 
-const RefundSchema = z.object({ invoiceId: z.coerce.number().int().positive(), date, amount: z.string().min(1, "Enter an amount.") });
+const RefundSchema = z.object({ invoiceId: z.coerce.number().int().positive(), date, amount: z.string().min(1, "Enter an amount."), rate: z.string().optional() });
 
 export async function refundAction(_: FormState, fd: FormData): Promise<FormState> {
   const ws = await requireWorkspace({ module: "finance" });
   const parsed = RefundSchema.safeParse(formObject(fd));
   if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors, message: FIX };
-  const amount = toMinor(parsed.data.amount);
-  if (!Number.isFinite(amount) || amount <= 0) return { errors: { amount: ["Enter a valid amount."] }, message: FIX };
   const [inv] = await db
-    .select({ issueDate: schema.invoices.issueDate, number: schema.invoices.number })
+    .select({ issueDate: schema.invoices.issueDate, number: schema.invoices.number, currency: schema.invoices.currency })
     .from(schema.invoices)
     .where(and(eq(schema.invoices.id, parsed.data.invoiceId), eq(schema.invoices.orgId, ws.org.id)))
     .limit(1);
   if (!inv) return { message: "Invoice not found." };
+  const docCur = inv.currency ?? ws.org.currency;
+  const amount = toMinor(parsed.data.amount, docCur);
+  if (!Number.isFinite(amount) || amount <= 0) return { errors: { amount: ["Enter a valid amount."] }, message: FIX };
   if (parsed.data.date < inv.issueDate) return { errors: { date: ["Refund date can't be before the invoice date."] }, message: FIX };
+  let rate: number | null = null;
+  if (inv.currency) {
+    rate = parseRate(parsed.data.rate);
+    if (!rate) return { errors: { rate: [`Enter the exchange rate to ${ws.org.currency}.`] }, message: FIX };
+  }
   const ctx = ctxOf(ws);
-  const err = await refundCustomer(ctx, parsed.data.invoiceId, amount, parsed.data.date);
+  const err = await refundCustomer(ctx, parsed.data.invoiceId, amount, parsed.data.date, rate);
   if (err) return { errors: { amount: [err] }, message: err };
-  await logActivity(ctx, { module: "finance", entityType: "invoice", entityId: parsed.data.invoiceId, action: "refund", summary: `Refunded ${formatMoney(amount, ws.org.currency)} on ${inv.number}` });
+  await logActivity(ctx, { module: "finance", entityType: "invoice", entityId: parsed.data.invoiceId, action: "refund", summary: `Refunded ${formatMoney(amount, docCur)} on ${inv.number}` });
   refresh();
   return { ok: true, message: "Refund recorded." };
 }

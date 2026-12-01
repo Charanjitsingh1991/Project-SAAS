@@ -10,6 +10,7 @@ import { ctxOf, logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/definitions";
 import { taxOption, type CountryPack } from "@/lib/countries";
 import { YMD, normalizeTaxId } from "@/lib/finance-utils";
+import { normalizeDocFx, parseRate } from "@/lib/fx";
 import { formObject } from "@/lib/format";
 import { postJournal } from "@/lib/ledger";
 import { taxOf, toMinor } from "@/lib/money";
@@ -42,6 +43,12 @@ const LineSchema = z.object({
   unitPrice: z.number().min(0, "Price can't be negative."),
   taxRate: z.number().min(0),
   taxCode: z.string().max(20).nullable().optional(),
+  hsnCode: z
+    .string()
+    .trim()
+    .regex(/^\d{4,8}$/, "HSN/SAC must be 4–8 digits.")
+    .nullable()
+    .optional(),
 });
 
 /** Header schema for the workspace's country: tax ID pattern and place-of-supply regions come from the pack. */
@@ -54,6 +61,16 @@ function invoiceSchema(pack: CountryPack) {
       customerName: z.string().trim().min(2, "Enter a customer name.").max(120),
       customerEmail: z.email("Invalid email.").optional(),
       billingAddress: z.string().max(500).optional(),
+      customerCity: z.string().trim().max(60).optional(),
+      customerPincode: z.string().trim().max(10).optional(),
+      customerCountry: z
+        .string()
+        .trim()
+        .toUpperCase()
+        .refine((s) => !s || /^[A-Z]{2}$/.test(s), "Use a 2-letter country code.")
+        .optional(),
+      currency: z.string().trim().toUpperCase().optional(),
+      exchangeRate: z.string().optional(),
       customerGstin: z
         .string()
         .transform(normalizeTaxId)
@@ -126,13 +143,21 @@ export async function saveInvoice(_: FormState, fd: FormData): Promise<FormState
     if (!c) return { errors: { companyId: ["Customer not found."] }, message: FIX };
   }
 
+  const fx = normalizeDocFx(ws.org.currency, v.currency, v.exchangeRate);
+  if ("error" in fx) return { errors: { exchangeRate: [fx.error] }, message: fx.error };
+
   const lines: InvoiceLineInput[] = [];
   for (const l of linesParsed.data) {
     const tax = resolveLineTax(pack, l);
     if (!tax) return { errors: { lines: [`Choose a valid ${pack.tax.name} rate.`] }, message: `Choose a valid ${pack.tax.name} rate.` };
-    lines.push({ productId: l.productId ?? null, description: l.description, quantity: l.quantity, unitPrice: toMinor(l.unitPrice), ...tax });
+    lines.push({ productId: l.productId ?? null, description: l.description, quantity: l.quantity, unitPrice: toMinor(l.unitPrice, fx.currency ?? ws.org.currency), hsnCode: l.hsnCode ?? null, ...tax });
   }
   const header = {
+    currency: fx.currency,
+    exchangeRate: fx.rate,
+    customerCity: v.customerCity || null,
+    customerPincode: v.customerPincode || null,
+    customerCountry: v.customerCountry || null,
     companyId: v.companyId ?? null,
     customerName: v.customerName,
     customerEmail: v.customerEmail ?? null,
@@ -221,19 +246,33 @@ const PaymentSchema = z.object({
   amount: z.string().min(1, "Enter an amount."),
   method: z.enum(methods, "Choose a method."),
   reference: z.string().max(80).optional(),
+  /** Exchange rate on the payment date (foreign-currency invoices only). */
+  rate: z.string().optional(),
 });
 
 export async function recordPaymentAction(_: FormState, fd: FormData): Promise<FormState> {
   const ws = await requireWorkspace({ module: "finance" });
   const parsed = PaymentSchema.safeParse(formObject(fd));
   if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors, message: FIX };
-  const amount = toMinor(parsed.data.amount);
+  const [inv] = await db
+    .select({ currency: schema.invoices.currency })
+    .from(schema.invoices)
+    .where(and(eq(schema.invoices.id, parsed.data.invoiceId), eq(schema.invoices.orgId, ws.org.id)))
+    .limit(1);
+  if (!inv) return { message: "Invoice not found." };
+  const amount = toMinor(parsed.data.amount, inv.currency ?? ws.org.currency);
   if (!Number.isFinite(amount) || amount <= 0) return { errors: { amount: ["Enter a valid amount."] }, message: FIX };
+  let rate: number | null = null;
+  if (inv.currency) {
+    rate = parseRate(parsed.data.rate);
+    if (!rate) return { errors: { rate: [`Enter the exchange rate to ${ws.org.currency}.`] }, message: FIX };
+  }
   const err = await recordPayment(ctxOf(ws), parsed.data.invoiceId, {
     date: parsed.data.date,
     amount,
     method: parsed.data.method,
     reference: parsed.data.reference ?? null,
+    rate,
   });
   if (err) return { errors: { amount: [err] }, message: err };
   refresh();
@@ -267,6 +306,8 @@ const ExpenseSchema = z
     dueDate: date.optional(),
     paymentMethod: z.enum(methods).optional(),
     reference: z.string().max(80).optional(),
+    currency: z.string().trim().toUpperCase().optional(),
+    exchangeRate: z.string().optional(),
   })
   .refine((v) => v.status === "paid" || !!v.dueDate, { path: ["dueDate"], message: "Add a due date for unpaid bills." });
 
@@ -275,11 +316,14 @@ export async function createExpenseAction(_: FormState, fd: FormData): Promise<F
   const parsed = ExpenseSchema.safeParse(formObject(fd));
   if (!parsed.success) return { errors: z.flattenError(parsed.error).fieldErrors, message: FIX };
   const v = parsed.data;
-  const amount = toMinor(v.amount);
+  const fx = normalizeDocFx(ws.org.currency, v.currency, v.exchangeRate);
+  if ("error" in fx) return { errors: { exchangeRate: [fx.error] }, message: fx.error };
+  const docCur = fx.currency ?? ws.org.currency;
+  const amount = toMinor(v.amount, docCur);
   if (!Number.isFinite(amount) || amount <= 0) return { errors: { amount: ["Must be greater than 0."] }, message: FIX };
   let tax = 0;
   if (v.gstAmount) {
-    tax = toMinor(v.gstAmount);
+    tax = toMinor(v.gstAmount, docCur);
     if (!Number.isFinite(tax) || tax < 0) return { errors: { gstAmount: [`Invalid ${packFor(ws).tax.name} amount.`] }, message: FIX };
   } else if (v.gstRate) {
     if (!packFor(ws).tax.rates.some((r) => r.kind === "standard" && r.rate === v.gstRate)) return { errors: { gstRate: [`Invalid ${packFor(ws).tax.name} rate.`] }, message: FIX };
@@ -302,6 +346,8 @@ export async function createExpenseAction(_: FormState, fd: FormData): Promise<F
     paymentMethod: v.status === "paid" ? (v.paymentMethod ?? "bank_transfer") : null,
     reference: v.reference ?? null,
     sourceType: "manual",
+    currency: fx.currency,
+    exchangeRate: fx.rate,
   });
   await logActivity(ctx, { module: "finance", entityType: "expense", entityId: expenseId, action: "created", summary: `Recorded ${v.status === "paid" ? "expense" : "bill"}: ${v.description}` });
   refresh();
@@ -310,9 +356,16 @@ export async function createExpenseAction(_: FormState, fd: FormData): Promise<F
 
 export async function payBillAction(_: FormState, fd: FormData): Promise<FormState> {
   const ws = await requireWorkspace({ module: "finance" });
-  const p = z.object({ expenseId: id, date, method: z.enum(methods) }).safeParse(formObject(fd));
+  const p = z.object({ expenseId: id, date, method: z.enum(methods), rate: z.string().optional() }).safeParse(formObject(fd));
   if (!p.success) return { errors: z.flattenError(p.error).fieldErrors, message: FIX };
-  const err = await payBill(ctxOf(ws), p.data.expenseId, p.data.date, p.data.method);
+  const [bill] = await db.select({ currency: schema.expenses.currency }).from(schema.expenses).where(and(eq(schema.expenses.id, p.data.expenseId), eq(schema.expenses.orgId, ws.org.id))).limit(1);
+  if (!bill) return { message: "Bill not found." };
+  let rate: number | null = null;
+  if (bill.currency) {
+    rate = parseRate(p.data.rate);
+    if (!rate) return { errors: { rate: [`Enter the exchange rate to ${ws.org.currency}.`] }, message: FIX };
+  }
+  const err = await payBill(ctxOf(ws), p.data.expenseId, p.data.date, p.data.method, rate);
   if (err) return { message: err };
   refresh();
   return { ok: true, message: "Bill paid." };

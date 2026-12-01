@@ -2,9 +2,11 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { Card, EmptyState, PageHeader, Stat, Table, Td, Th } from "@/components/app/ui";
 import { fiscalYearFor } from "@/lib/countries";
-import { balanceSheet, cashMovement, gstSummary, profitAndLoss, receivables, trialBalance, type PlRow } from "@/lib/finance";
+import { accountBalances, balanceSheet, cashMovement, gstSummary, payables, profitAndLoss, receivables, trialBalance, type PlRow } from "@/lib/finance";
 import { AGING_BUCKETS, AGING_LABEL, YMD } from "@/lib/finance-utils";
 import { formatDate, formatMoney, formatPeriod, todayYmd } from "@/lib/format";
+import { formatRate } from "@/lib/fx";
+import { fxSettlements } from "@/lib/fx-data";
 import { corporateTaxEstimate, taxReturn } from "@/lib/tax-return";
 import { packFor, requireWorkspace } from "@/lib/tenancy";
 import { cn } from "@/lib/utils";
@@ -14,7 +16,7 @@ import { CorporateTaxCard, TaxReturnView } from "./tax-return-view";
 
 export const metadata: Metadata = { title: "Reports" };
 
-const REPORT_KEYS = ["pl", "bs", "tb", "aging", "tax", "gst", "cash"] as const;
+const REPORT_KEYS = ["pl", "bs", "tb", "aging", "ap", "tax", "gst", "cash", "fx"] as const;
 type ReportKey = (typeof REPORT_KEYS)[number];
 
 /** First and last day of the calendar month / quarter containing `ymd`, shifted back `back` periods. */
@@ -43,9 +45,11 @@ export default async function ReportsPage({ searchParams }: PageProps<"/app/fina
     { key: "bs", label: "Balance sheet" },
     { key: "tb", label: "Trial balance" },
     { key: "aging", label: "Receivables aging" },
+    { key: "ap", label: "Payables aging" },
     { key: "tax", label: pack.tax.returnName },
     { key: "gst", label: `${pack.tax.name} by month` },
     { key: "cash", label: "Cash" },
+    { key: "fx", label: "FX gain / loss" },
   ];
   const today = todayYmd();
   const [fyFrom, fyTo] = fiscalYearFor(today, ws.org.fiscalYearStart);
@@ -245,10 +249,12 @@ export default async function ReportsPage({ searchParams }: PageProps<"/app/fina
     );
   } else if (r === "aging") {
     const a = await receivables(orgId, today);
+    const foreignInvoices = a.invoices.filter((i) => i.currency);
     body =
       a.customers.length === 0 ? (
         <EmptyState title="No outstanding receivables" />
       ) : (
+        <>
         <Card>
           <Table>
             <thead>
@@ -286,9 +292,154 @@ export default async function ReportsPage({ searchParams }: PageProps<"/app/fina
             </tbody>
           </Table>
         </Card>
+        {foreignInvoices.length > 0 && (
+          <Card title="Foreign-currency invoices" className="mt-4">
+            <Table>
+              <thead>
+                <tr>
+                  <Th>Invoice</Th>
+                  <Th>Customer</Th>
+                  <Th>Due</Th>
+                  <Th className="text-right">Open (document currency)</Th>
+                  <Th className="text-right">Open in {cur}</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {foreignInvoices.map((i) => (
+                  <tr key={i.id}>
+                    <Td>
+                      <Link href={`/app/finance/invoices/${i.id}`} className="font-medium hover:underline">
+                        {i.number}
+                      </Link>
+                    </Td>
+                    <Td>{i.customerName}</Td>
+                    <Td className="whitespace-nowrap">{formatDate(i.dueDate)}</Td>
+                    <Td className="text-right tabular-nums">{formatMoney(i.docBalance, i.currency!)}</Td>
+                    <Td className="text-right tabular-nums">{money(i.balance)}</Td>
+                  </tr>
+                ))}
+              </tbody>
+            </Table>
+          </Card>
+        )}
+        </>
       );
+  } else if (r === "ap") {
+    const a = await payables(orgId, today);
+    const foreignBills = a.bills.filter((b) => b.currency);
+    body =
+      a.bills.length === 0 ? (
+        <EmptyState title="No unpaid bills" />
+      ) : (
+        <>
+          <Card>
+            <Table>
+              <thead>
+                <tr>
+                  <Th>Bill</Th>
+                  <Th>Vendor</Th>
+                  <Th>Due</Th>
+                  <Th>Bucket</Th>
+                  <Th className="text-right">Open (document currency)</Th>
+                  <Th className="text-right">Open in {cur}</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {a.bills.map((b) => (
+                  <tr key={b.id}>
+                    <Td className="font-medium">{b.description}</Td>
+                    <Td>{b.vendorName}</Td>
+                    <Td className="whitespace-nowrap">{formatDate(b.dueDate)}</Td>
+                    <Td className="text-ink-soft">{AGING_LABEL[b.bucket]}</Td>
+                    <Td className="text-right tabular-nums">{formatMoney(b.docBalance, b.currency ?? cur)}</Td>
+                    <Td className="text-right tabular-nums">{money(b.balance)}</Td>
+                  </tr>
+                ))}
+                <tr className="bg-paper/40 font-semibold">
+                  <td colSpan={5} className="border-b border-line/70 px-5 py-3">
+                    Total payable
+                  </td>
+                  <Td className="text-right tabular-nums">{money(a.total)}</Td>
+                </tr>
+              </tbody>
+            </Table>
+          </Card>
+          <Card title="By age" className="mt-4">
+            <Table>
+              <thead>
+                <tr>
+                  {AGING_BUCKETS.map((k) => (
+                    <Th key={k} className="text-right">
+                      {AGING_LABEL[k]}
+                    </Th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  {AGING_BUCKETS.map((k) => (
+                    <Td key={k} className="text-right tabular-nums">
+                      {a.totals[k] ? money(a.totals[k]) : "—"}
+                    </Td>
+                  ))}
+                </tr>
+              </tbody>
+            </Table>
+            {foreignBills.length > 0 && <p className="mt-3 text-xs text-ink-mute">{foreignBills.length} bill(s) are in a foreign currency; totals use their carrying amount in {cur}.</p>}
+          </Card>
+        </>
+      );
+  } else if (r === "fx") {
+    const [rows, bal] = await Promise.all([fxSettlements(orgId, from, to), accountBalances(orgId, { from, to })]);
+    const key = (k: string) => bal.find((x) => x.systemKey === k)?.balance ?? 0;
+    const realized = key("fx_gain") - key("fx_loss");
+    const unrealized = key("fx_unrealized_gain") - key("fx_unrealized_loss");
+    body = (
+      <>
+        <div className="mb-4 grid gap-4 sm:grid-cols-3">
+          <Stat label="Realized FX gain / (loss)" value={money(realized)} tone={realized >= 0 ? "mint" : "peach"} />
+          <Stat label="Unrealized (revaluation)" value={money(unrealized)} tone="card" />
+          <Stat label="Net FX result" value={money(realized + unrealized)} tone="butter" />
+        </div>
+        {rows.length === 0 ? (
+          <EmptyState title="No foreign-currency settlements in this period">Record a payment or bill payment on a foreign-currency document to see realized FX here.</EmptyState>
+        ) : (
+          <Card title="Realized FX by settlement">
+            <Table>
+              <thead>
+                <tr>
+                  <Th>Date</Th>
+                  <Th>Document</Th>
+                  <Th>Party</Th>
+                  <Th className="text-right">Amount</Th>
+                  <Th className="text-right">Booked rate</Th>
+                  <Th className="text-right">Settled rate</Th>
+                  <Th className="text-right">Gain / (loss)</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((x, i) => (
+                  <tr key={i}>
+                    <Td className="whitespace-nowrap">{formatDate(x.date)}</Td>
+                    <Td>{x.kind === "receipt" ? `Receipt · ${x.ref}` : `Bill · ${x.ref}`}</Td>
+                    <Td>{x.party}</Td>
+                    <Td className="text-right tabular-nums">{formatMoney(Math.abs(x.docAmount), x.currency || cur)}</Td>
+                    <Td className="text-right tabular-nums">{formatRate(x.carryingRate)}</Td>
+                    <Td className="text-right tabular-nums">{formatRate(x.settledRate)}</Td>
+                    <Td className={cn("text-right font-medium tabular-nums", x.fx < 0 && "text-signal")}>{money(x.fx)}</Td>
+                  </tr>
+                ))}
+              </tbody>
+            </Table>
+          </Card>
+        )}
+        <p className="mt-3 text-xs text-ink-mute">
+          Unrealized gains and losses come from period-end revaluations (Currencies tab) and reverse automatically the next day. Ledger accounts: FX gain/loss and unrealized FX gain/loss.
+        </p>
+      </>
+    );
   } else if (r === "tax") {
-    const { input, counts } = await loadTaxReturnInput(orgId, ws.org.state, from, to);
+    const { input, counts } = await loadTaxReturnInput(orgId, ws.org.state, from, to, cur);
     const ret = taxReturn(pack, input);
     let ct: React.ReactNode = null;
     if (pack.corporateTax) {
@@ -404,7 +555,7 @@ export default async function ReportsPage({ searchParams }: PageProps<"/app/fina
     <>
       <PageHeader
         title="Reports"
-        description={`${REPORTS.find((x) => x.key === r)?.label} · ${r === "aging" ? `as of ${formatDate(today)}` : asOfOnly ? `as of ${formatDate(to)}` : range}`}
+        description={`${REPORTS.find((x) => x.key === r)?.label} · ${r === "aging" || r === "ap" ? `as of ${formatDate(today)}` : asOfOnly ? `as of ${formatDate(to)}` : range}`}
         tabs={FINANCE_TABS("reports")}
       />
       <div className="mb-4 flex flex-wrap items-end justify-between gap-3 print:hidden">
@@ -415,7 +566,7 @@ export default async function ReportsPage({ searchParams }: PageProps<"/app/fina
             </Link>
           ))}
         </div>
-        {r !== "aging" && (
+        {r !== "aging" && r !== "ap" && (
           <form action="/app/finance/reports" className="flex flex-wrap items-end gap-2">
             <input type="hidden" name="r" value={r} />
             <label className="text-xs text-ink-soft">

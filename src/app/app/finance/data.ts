@@ -22,6 +22,8 @@ export async function invoiceFormOptions(orgId: number): Promise<{ customers: Cu
       address: [c.billingAddress, c.city].filter(Boolean).join(", "),
       region: c.state ?? "",
       email: email.get(c.id) ?? "",
+      city: c.city ?? "",
+      defaultCurrency: c.defaultCurrency,
     })),
     products: products
       .filter((p) => p.active)

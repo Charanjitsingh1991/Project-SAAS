@@ -394,6 +394,8 @@ export const companies = sqliteTable(
     state: text("state"),
     country: text("country").default("India"),
     ownerId: integer("owner_id"),
+    /** Finance: ISO 4217 currency pre-selected on this customer's invoices (null = workspace currency). */
+    defaultCurrency: text("default_currency"),
     createdAt: createdAt(),
   },
   (t) => [index("companies_org").on(t.orgId)],
@@ -491,7 +493,7 @@ export const accounts = sqliteTable(
   (t) => [uniqueIndex("account_org_code").on(t.orgId, t.code), index("account_org_key").on(t.orgId, t.systemKey)],
 );
 
-export const SOURCE_TYPES = ["invoice", "payment", "expense", "bill_payment", "payroll", "stock", "manual", "reversal", "credit_note", "claim", "loan", "settlement", "stock_count"] as const;
+export const SOURCE_TYPES = ["invoice", "payment", "expense", "bill_payment", "payroll", "stock", "manual", "reversal", "credit_note", "claim", "loan", "settlement", "stock_count", "fx_reval"] as const;
 
 export const journalEntries = sqliteTable(
   "journal_entries",
@@ -536,6 +538,8 @@ export const vendors = sqliteTable(
     phone: text("phone"),
     gstin: text("gstin"),
     address: text("address"),
+    /** ISO 4217 currency pre-selected on this vendor's bills (null = workspace currency). */
+    defaultCurrency: text("default_currency"),
     createdAt: createdAt(),
   },
   (t) => [index("vendors_org").on(t.orgId)],
@@ -568,6 +572,27 @@ export const invoices = sqliteTable(
     dealId: integer("deal_id"),
     projectId: integer("project_id"),
     sentAt: integer("sent_at", { mode: "timestamp" }),
+    /** Document currency (ISO 4217); null = the workspace base currency. Amounts above are in this currency. */
+    currency: text("currency"),
+    /** 1 unit of document currency in base currency (1 for base-currency documents). */
+    exchangeRate: real("exchange_rate").notNull().default(1),
+    /** Base-currency amounts posted to the ledger; null = same as the document amounts. */
+    baseSubtotal: integer("base_subtotal"),
+    baseTaxTotal: integer("base_tax_total"),
+    baseTotal: integer("base_total"),
+    /** Buyer address parts needed by e-invoicing exports. */
+    customerCity: text("customer_city"),
+    customerPincode: text("customer_pincode"),
+    customerCountry: text("customer_country"),
+    /** India e-invoice (IRP): values pasted back after uploading the exported JSON. */
+    irn: text("irn"),
+    irnAckNo: text("irn_ack_no"),
+    irnAckDate: text("irn_ack_date"),
+    irnSignedQr: text("irn_signed_qr"),
+    /** UAE e-invoice (PINT AE): UUID stamped at first export and the ASP's reference once submitted. */
+    einvoiceUuid: text("einvoice_uuid"),
+    einvoiceRef: text("einvoice_ref"),
+    einvoiceExportedAt: integer("einvoice_exported_at", { mode: "timestamp" }),
     createdAt: createdAt(),
   },
   (t) => [uniqueIndex("invoice_org_number").on(t.orgId, t.number), index("invoices_org_status").on(t.orgId, t.status)],
@@ -590,6 +615,8 @@ export const invoiceLines = sqliteTable(
     taxCode: text("tax_code"),
     amount: money("amount"), // quantity × unitPrice (excl. tax)
     taxAmount: money("tax_amount"),
+    /** HSN (goods) / SAC (services) code, required on India e-invoices. */
+    hsnCode: text("hsn_code"),
     sortOrder: integer("sort_order").notNull().default(0),
   },
   (t) => [index("invoice_lines_inv").on(t.invoiceId)],
@@ -609,6 +636,14 @@ export const payments = sqliteTable(
     amount: money("amount"),
     method: text("method", { enum: PAYMENT_METHODS }).notNull().default("bank_transfer"),
     reference: text("reference"),
+    /** Foreign-currency invoices: the amount above is in the invoice currency; this is the rate on the payment date. */
+    exchangeRate: real("exchange_rate"),
+    /** Base amount received in the bank (signed like amount); null = same as amount. */
+    baseAmount: integer("base_amount"),
+    /** Base amount of the receivable cleared at the invoice's carrying rate (signed like amount). */
+    arBase: integer("ar_base"),
+    /** Realized FX gain (+) / loss (−) posted with this payment. */
+    fxDiff: integer("fx_diff"),
     createdAt: createdAt(),
   },
   (t) => [index("payments_inv").on(t.invoiceId)],
@@ -634,6 +669,16 @@ export const expenses = sqliteTable(
     reference: text("reference"),
     sourceType: text("source_type", { enum: ["manual", "payroll", "purchase_order"] }).notNull().default("manual"),
     sourceId: integer("source_id"),
+    /** Document currency (ISO 4217); null = base. amount/taxAmount/total above are in this currency. */
+    currency: text("currency"),
+    exchangeRate: real("exchange_rate").notNull().default(1),
+    baseAmount: integer("base_amount"),
+    baseTaxAmount: integer("base_tax_amount"),
+    baseTotal: integer("base_total"),
+    /** Rate and base amount actually paid when a foreign bill is settled later; fxDiff is the realized gain (+) / loss (−). */
+    paidRate: real("paid_rate"),
+    paidBase: integer("paid_base"),
+    fxDiff: integer("fx_diff"),
     createdAt: createdAt(),
   },
   (t) => [index("expenses_org_date").on(t.orgId, t.date)],
@@ -1235,6 +1280,14 @@ export const creditNotes = sqliteTable(
     taxTotal: money("tax_total"),
     total: money("total"),
     restock: integer("restock", { mode: "boolean" }).notNull().default(false),
+    /** Inherited from the invoice: currency (null = base) and the invoice's rate. */
+    currency: text("currency"),
+    exchangeRate: real("exchange_rate").notNull().default(1),
+    baseSubtotal: integer("base_subtotal"),
+    baseTaxTotal: integer("base_tax_total"),
+    baseTotal: integer("base_total"),
+    /** Base amount of the receivable credited (equals baseTotal except when the note settles the invoice). */
+    arBase: integer("ar_base"),
     createdAt: createdAt(),
   },
   (t) => [uniqueIndex("cn_org_number").on(t.orgId, t.number)],
@@ -1701,4 +1754,107 @@ export const aiQueries = sqliteTable(
     createdAt: createdAt(),
   },
   (t) => [index("ai_queries_org_created").on(t.orgId, t.createdAt)],
+);
+
+// --- Finance completion ---
+
+/** Last exchange rate used per currency in a workspace (pre-fills the next document). 1 unit of currency = `rate` base units. */
+export const fxRates = sqliteTable(
+  "fx_rates",
+  {
+    id: id(),
+    orgId: orgId(),
+    currency: text("currency").notNull(),
+    rate: real("rate").notNull(),
+    date: text("date").notNull(),
+    source: text("source", { enum: ["invoice", "expense", "payment", "bill_payment", "revaluation", "manual"] })
+      .notNull()
+      .default("manual"),
+    createdAt: createdAt(),
+  },
+  (t) => [index("fx_rates_org_cur").on(t.orgId, t.currency, t.id)],
+);
+
+/** Period-end revaluations of open foreign receivables/payables (unrealized FX, auto-reversed the next day). */
+export const fxRevaluations = sqliteTable(
+  "fx_revaluations",
+  {
+    id: id(),
+    orgId: orgId(),
+    date: text("date").notNull(),
+    /** JSON { CUR: rate } entered for the run. */
+    rates: text("rates").notNull().default("{}"),
+    arAdjustment: money("ar_adjustment"),
+    apAdjustment: money("ap_adjustment"),
+    netGainLoss: money("net_gain_loss"),
+    /** JSON array of the journal entry ids posted (the revaluation, then its reversal). */
+    entryIds: text("entry_ids").notNull().default("[]"),
+    status: text("status", { enum: ["posted", "undone"] })
+      .notNull()
+      .default("posted"),
+    createdBy: integer("created_by"),
+    createdAt: createdAt(),
+  },
+  (t) => [index("fx_reval_org_date").on(t.orgId, t.date)],
+);
+
+/** Seller details India's IRP / UAE PINT AE exports need and the workspace record doesn't carry. One row per workspace. */
+export const einvoiceSettings = sqliteTable(
+  "einvoice_settings",
+  {
+    id: id(),
+    orgId: orgId(),
+    legalName: text("legal_name"),
+    tradeName: text("trade_name"),
+    addressLine1: text("address_line1"),
+    addressLine2: text("address_line2"),
+    city: text("city"),
+    pincode: text("pincode"),
+    phone: text("phone"),
+    email: text("email"),
+    /** UAE legal registration (TL trade licence, EID Emirates ID, PAS passport, CD cabinet decision). */
+    legalIdType: text("legal_id_type"),
+    legalId: text("legal_id"),
+    legalAuthority: text("legal_authority"),
+    /** UAE: payee IBAN for credit-transfer payment means. */
+    iban: text("iban"),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("einvoice_settings_org").on(t.orgId)],
+);
+
+/** Saved consolidation setups of a user across the workspaces they own/administer (the group belongs to the user, not a tenant). */
+export const consolidationGroups = sqliteTable(
+  "consolidation_groups",
+  {
+    id: id(),
+    userId: integer("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    /** JSON array of organization ids; re-checked against current owner/admin memberships on every load. */
+    orgIds: text("org_ids").notNull().default("[]"),
+    presentationCurrency: text("presentation_currency").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [index("consolidation_groups_user").on(t.userId)],
+);
+
+/** Manual intercompany elimination entries of a consolidation group (balanced lines in presentation-currency minor units). */
+export const consolidationEliminations = sqliteTable(
+  "consolidation_eliminations",
+  {
+    id: id(),
+    groupId: integer("group_id")
+      .notNull()
+      .references(() => consolidationGroups.id, { onDelete: "cascade" }),
+    memo: text("memo").notNull(),
+    /** Reporting period the entry applies to (it is only applied when the same period is consolidated). */
+    periodFrom: text("period_from").notNull(),
+    periodTo: text("period_to").notNull(),
+    /** JSON array of { key, debit, credit }. */
+    lines: text("lines").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [index("consolidation_elim_group").on(t.groupId)],
 );

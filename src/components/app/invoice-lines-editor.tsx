@@ -6,9 +6,9 @@ import { countryPack, taxOption, type CountryPack } from "@/lib/countries";
 import { formatMoney, taxOf, toMinor } from "@/lib/money";
 
 export type EditorProduct = { id: number; name: string; sku: string; price: number; taxRate: number };
-export type EditorLine = { productId: number | null; description: string; quantity: number; unitPrice: number; taxRate: number; taxCode?: string | null };
+export type EditorLine = { productId: number | null; description: string; quantity: number; unitPrice: number; taxRate: number; taxCode?: string | null; hsnCode?: string | null };
 
-type Row = { key: number; productId: string; description: string; quantity: string; unitPrice: string; taxCode: string };
+type Row = { key: number; productId: string; description: string; quantity: string; unitPrice: string; taxCode: string; hsnCode: string };
 
 const cell = "h-9 w-full rounded-lg border border-line bg-paper/60 px-2 text-sm outline-none focus:border-ink focus:bg-card";
 
@@ -29,14 +29,18 @@ export function InvoiceLinesEditor({
   name = "lines",
   error,
   country = "IN",
+  showHsn = false,
 }: {
   products: EditorProduct[];
   initial?: EditorLine[];
+  /** Document currency: drives money formatting and the minor-unit digits of totals. */
   currency?: string;
   name?: string;
   error?: string;
   /** Workspace country code; drives the tax options and labels. */
   country?: string | null;
+  /** Show an HSN/SAC code column (India e-invoicing needs it on every line). */
+  showHsn?: boolean;
 }) {
   const pack = countryPack(country);
   const defaultCode = pack.tax.defaultCode;
@@ -49,6 +53,7 @@ export function InvoiceLinesEditor({
       quantity: String(l.quantity),
       unitPrice: l.unitPrice ? String(l.unitPrice) : "",
       taxCode: taxOption(pack, l.taxCode, l.taxRate).code,
+      hsnCode: l.hsnCode ?? "",
     })),
   );
 
@@ -63,13 +68,13 @@ export function InvoiceLinesEditor({
   const calc = useMemo(() => {
     const lines = rows.map((r) => {
       const qty = Number(r.quantity) || 0;
-      const amount = Math.round(qty * (toMinor(r.unitPrice) || 0));
+      const amount = Math.round(qty * (toMinor(r.unitPrice, currency) || 0));
       return { amount, tax: taxOf(amount, rateOf(pack, r.taxCode)) };
     });
     const subtotal = lines.reduce((s, l) => s + l.amount, 0);
     const tax = lines.reduce((s, l) => s + l.tax, 0);
     return { lines, subtotal, tax, total: subtotal + tax };
-  }, [rows, pack]);
+  }, [rows, pack, currency]);
 
   const json = JSON.stringify(
     rows.map((r) => ({
@@ -79,6 +84,7 @@ export function InvoiceLinesEditor({
       unitPrice: Number(String(r.unitPrice).replace(/,/g, "") || 0),
       taxRate: rateOf(pack, r.taxCode),
       taxCode: r.taxCode,
+      hsnCode: r.hsnCode.trim() || null,
     })),
   );
 
@@ -86,11 +92,12 @@ export function InvoiceLinesEditor({
     <div>
       <input type="hidden" name={name} value={json} />
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[900px] text-sm">
+        <table className={`w-full text-sm ${showHsn ? "min-w-[1000px]" : "min-w-[900px]"}`}>
           <thead>
             <tr className="text-left font-mono text-[11px] tracking-widest text-ink-mute uppercase">
               <th className="pb-2 pr-2 font-normal">Product</th>
               <th className="pb-2 pr-2 font-normal">Description</th>
+              {showHsn && <th className="w-28 pb-2 pr-2 font-normal">HSN / SAC</th>}
               <th className="w-20 pb-2 pr-2 font-normal">Qty</th>
               <th className="w-28 pb-2 pr-2 font-normal">Unit price</th>
               <th className="w-40 pb-2 pr-2 font-normal">{pack.tax.name}</th>
@@ -114,6 +121,11 @@ export function InvoiceLinesEditor({
                 <td className="pr-2 pb-2">
                   <input aria-label="Description" value={r.description} onChange={(e) => patch(r.key, { description: e.target.value })} placeholder="Description" className={cell} />
                 </td>
+                {showHsn && (
+                  <td className="pr-2 pb-2">
+                    <input aria-label="HSN or SAC code" inputMode="numeric" maxLength={8} value={r.hsnCode} onChange={(e) => patch(r.key, { hsnCode: e.target.value })} placeholder="e.g. 998314" className={cell} />
+                  </td>
+                )}
                 <td className="pr-2 pb-2">
                   <input aria-label="Quantity" inputMode="decimal" value={r.quantity} onChange={(e) => patch(r.key, { quantity: e.target.value })} className={cell} />
                 </td>
@@ -159,7 +171,7 @@ export function InvoiceLinesEditor({
         <button
           type="button"
           onClick={() => {
-            setRows((rs) => [...rs, { key: seq, productId: "", description: "", quantity: "1", unitPrice: "", taxCode: defaultCode }]);
+            setRows((rs) => [...rs, { key: seq, productId: "", description: "", quantity: "1", unitPrice: "", taxCode: defaultCode, hsnCode: "" }]);
             setSeq(seq + 1);
           }}
           className="inline-flex h-8 items-center gap-1.5 rounded-full border border-line px-3 text-xs font-medium transition hover:border-ink"

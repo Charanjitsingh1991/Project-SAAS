@@ -44,7 +44,7 @@ export default async function RecurringPage() {
       .where(eq(schema.recurringInvoices.orgId, ws.org.id))
       .orderBy(desc(schema.recurringInvoices.active), schema.recurringInvoices.nextDate),
     db
-      .select({ id: schema.invoices.id, number: schema.invoices.number, customer: schema.invoices.customerName, total: schema.invoices.total })
+      .select({ id: schema.invoices.id, number: schema.invoices.number, customer: schema.invoices.customerName, total: schema.invoices.total, currency: schema.invoices.currency })
       .from(schema.invoices)
       .where(and(eq(schema.invoices.orgId, ws.org.id), ne(schema.invoices.status, "void")))
       .orderBy(desc(schema.invoices.issueDate), desc(schema.invoices.id))
@@ -93,7 +93,7 @@ export default async function RecurringPage() {
                       {r.lastGeneratedAt && <span className="block text-xs text-ink-mute">last run {formatDateTime(r.lastGeneratedAt)}</span>}
                     </Td>
                     <Td>{inv.customerName}</Td>
-                    <Td className="text-right tabular-nums">{formatMoney(inv.total, cur)}</Td>
+                    <Td className="text-right tabular-nums">{formatMoney(inv.total, inv.currency ?? cur)}</Td>
                     <Td className="capitalize">
                       {r.frequency}
                       <span className="block text-xs text-ink-mute normal-case">{r.autoSend ? "sent automatically" : "created as drafts"}</span>
@@ -133,7 +133,7 @@ export default async function RecurringPage() {
               label="Template invoice"
               name="templateInvoiceId"
               placeholder="— Choose an invoice —"
-              options={invoices.filter((i) => !scheduled.has(i.id)).map((i) => ({ value: i.id, label: `${i.number} · ${i.customer} · ${formatMoney(i.total, cur)}` }))}
+              options={invoices.filter((i) => !scheduled.has(i.id)).map((i) => ({ value: i.id, label: `${i.number} · ${i.customer} · ${formatMoney(i.total, i.currency ?? cur)}` }))}
               className="[&_select]:normal-case"
             />
             <Select label="Repeat" name="frequency" options={["monthly", "quarterly", "yearly"]} defaultValue="monthly" />
