@@ -1,6 +1,6 @@
 "use server";
 
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { refresh } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
@@ -9,8 +9,10 @@ import { ctxOf, logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/definitions";
 import { formObject, todayYmd, toMinor } from "@/lib/format";
 import { convertQuoteToInvoice } from "@/lib/posting";
+import { createSigningRequest, emailSigningLink, signingUrl } from "@/lib/quote-sign";
 import { canConvertQuote, canMoveQuote, computeQuoteLines, quoteDisplayStatus, type QuoteStatus } from "@/lib/quotes";
 import { packFor, planModules, requireWorkspace } from "@/lib/tenancy";
+import { appOrigin } from "@/lib/url";
 
 type Ws = Awaited<ReturnType<typeof requireWorkspace>>;
 
@@ -183,8 +185,52 @@ export async function setQuoteStatus(fd: FormData) {
     redirect(quoteUrl(q.id, `?error=${encodeURIComponent(display === "expired" ? "This quote has expired. Revise it to draft and extend the validity date." : "That status change isn't allowed.")}`));
   }
   await db.update(schema.quotes).set({ status: to.data }).where(and(eq(schema.quotes.id, q.id), eq(schema.quotes.orgId, ws.org.id)));
+  if (to.data !== "sent") await revokeOpenLinks(ws.org.id, q.id);
   await logActivity(ctxOf(ws), { module: "crm", entityType: "quote", entityId: q.id, action: `status_${to.data}`, summary: `Quote ${q.number}: ${display} → ${to.data}` });
   refresh();
+}
+
+/** Close every unrevoked signing link of a quote (revising or manually deciding a quote ends online signing). */
+async function revokeOpenLinks(orgId: number, quoteId: number) {
+  const R = schema.quoteSignatureRequests;
+  await db.update(R).set({ revokedAt: new Date() }).where(and(eq(R.orgId, orgId), eq(R.quoteId, quoteId), isNull(R.revokedAt)));
+}
+
+const SendSchema = z.object({
+  id: z.coerce.number().int().positive(),
+  email: z.string().trim().toLowerCase().max(200).pipe(z.email()),
+  message: z.string().trim().max(500).optional(),
+});
+
+/** Creates a secret /q/[token] link for the customer, emails it and marks the quote as sent. */
+export async function sendQuoteForSignature(fd: FormData) {
+  const ws = await requireWorkspace({ module: "crm" });
+  const orgId = ws.org.id;
+  const q = await loadQuote(orgId, Number(fd.get("id")));
+  if (!q) redirect("/app/crm/quotes");
+  const bad = (m: string) => redirect(quoteUrl(q.id, `?error=${encodeURIComponent(m)}`));
+  const p = SendSchema.safeParse({ id: fd.get("id"), email: String(fd.get("email") ?? ""), message: String(fd.get("message") ?? "") || undefined });
+  if (!p.success) return bad("Enter a valid customer email address.");
+  if (q.status !== "draft" && q.status !== "sent") return bad("Only draft or sent quotes can be sent for signature.");
+  if (quoteDisplayStatus(q, todayYmd()) === "expired") return bad("This quote has expired. Revise it to draft and extend the validity date first.");
+  const [{ n }] = await db.select({ n: sql<number>`count(*)` }).from(schema.quoteLines).where(and(eq(schema.quoteLines.quoteId, q.id), eq(schema.quoteLines.orgId, orgId)));
+  if (!Number(n)) return bad("Add at least one line before sending.");
+
+  const link = await createSigningRequest(orgId, q.id, p.data.email, ws.user.id);
+  if (q.status === "draft") await db.update(schema.quotes).set({ status: "sent" }).where(and(eq(schema.quotes.id, q.id), eq(schema.quotes.orgId, orgId)));
+  const sent = await emailSigningLink({ orgName: ws.org.name, currency: ws.org.currency, quote: q, to: p.data.email, url: signingUrl(await appOrigin(), link.token), message: p.data.message });
+  await db.update(schema.quoteSignatureRequests).set({ emailSent: sent }).where(and(eq(schema.quoteSignatureRequests.id, link.id), eq(schema.quoteSignatureRequests.orgId, orgId)));
+  await logActivity(ctxOf(ws), { module: "crm", entityType: "quote", entityId: q.id, action: "sent_for_signature", summary: `Quote ${q.number} sent for signature to ${p.data.email}${sent ? "" : " (email not delivered, link shared manually)"}` });
+  redirect(quoteUrl(q.id, `?notice=${sent ? "sent" : "nomail"}`));
+}
+
+export async function revokeQuoteSignature(fd: FormData) {
+  const ws = await requireWorkspace({ module: "crm" });
+  const q = await loadQuote(ws.org.id, Number(fd.get("id")));
+  if (!q) redirect("/app/crm/quotes");
+  await revokeOpenLinks(ws.org.id, q.id);
+  await logActivity(ctxOf(ws), { module: "crm", entityType: "quote", entityId: q.id, action: "signature_revoked", summary: `Revoked the signing link for quote ${q.number}` });
+  redirect(quoteUrl(q.id, "?notice=revoked"));
 }
 
 export async function convertQuote(fd: FormData) {
@@ -203,6 +249,8 @@ export async function deleteQuote(fd: FormData) {
   const q = await loadQuote(ws.org.id, Number(fd.get("id")));
   if (!q) redirect("/app/crm/quotes");
   if (q.status === "invoiced") redirect(quoteUrl(q.id, `?error=${encodeURIComponent("Invoiced quotes can't be deleted.")}`));
+  await db.delete(schema.quoteSignatures).where(and(eq(schema.quoteSignatures.quoteId, q.id), eq(schema.quoteSignatures.orgId, ws.org.id)));
+  await db.delete(schema.quoteSignatureRequests).where(and(eq(schema.quoteSignatureRequests.quoteId, q.id), eq(schema.quoteSignatureRequests.orgId, ws.org.id)));
   await db.delete(schema.quoteLines).where(and(eq(schema.quoteLines.quoteId, q.id), eq(schema.quoteLines.orgId, ws.org.id)));
   await db.delete(schema.quotes).where(and(eq(schema.quotes.id, q.id), eq(schema.quotes.orgId, ws.org.id)));
   await logActivity(ctxOf(ws), { module: "crm", entityType: "quote", entityId: q.id, action: "deleted", summary: `Deleted quote ${q.number}` });

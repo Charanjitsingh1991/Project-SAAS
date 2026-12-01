@@ -906,6 +906,10 @@ export const tickets = sqliteTable(
     csatRating: integer("csat_rating"),
     csatComment: text("csat_comment"),
     publicToken: text("public_token").notNull(),
+    /** Requester's phone (E.164) for WhatsApp tickets. */
+    requesterPhone: text("requester_phone"),
+    /** Thread key per channel: WhatsApp number, chat session id, first email Message-ID. */
+    channelRef: text("channel_ref"),
     createdAt: createdAt(),
     updatedAt: integer("updated_at", { mode: "timestamp" })
       .notNull()
@@ -926,9 +930,14 @@ export const ticketMessages = sqliteTable(
     authorId: integer("author_id"),
     body: text("body").notNull(),
     internal: integer("internal", { mode: "boolean" }).notNull().default(false),
+    /** Provider message id (email Message-ID, WhatsApp wamid); dedupes webhook retries. */
+    externalId: text("external_id"),
+    /** Outbound delivery state: sent | delivered | read | failed. */
+    deliveryStatus: text("delivery_status"),
+    deliveryError: text("delivery_error"),
     createdAt: createdAt(),
   },
-  (t) => [index("ticket_msgs").on(t.ticketId)],
+  (t) => [index("ticket_msgs").on(t.ticketId), uniqueIndex("ticket_msgs_external").on(t.orgId, t.externalId)],
 );
 
 export const slaPolicies = sqliteTable(
@@ -1701,4 +1710,115 @@ export const aiQueries = sqliteTable(
     createdAt: createdAt(),
   },
   (t) => [index("ai_queries_org_created").on(t.orgId, t.createdAt)],
+);
+
+// --- CRM/Helpdesk/Analytics completion ---
+
+/** Secret public signing link for a quote (/q/[token]). One active link per quote; older ones are revoked. */
+export const quoteSignatureRequests = sqliteTable(
+  "quote_signature_requests",
+  {
+    id: id(),
+    orgId: orgId(),
+    quoteId: integer("quote_id")
+      .notNull()
+      .references(() => quotes.id, { onDelete: "cascade" }),
+    token: text("token").notNull(),
+    signerEmail: text("signer_email").notNull(),
+    sentById: integer("sent_by_id"),
+    /** Whether the signing email was accepted by the mail provider. */
+    emailSent: integer("email_sent", { mode: "boolean" }).notNull().default(false),
+    viewedAt: integer("viewed_at", { mode: "timestamp" }),
+    revokedAt: integer("revoked_at", { mode: "timestamp" }),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("quote_sign_token").on(t.token), index("quote_sign_quote").on(t.quoteId)],
+);
+
+/** The customer's decision with its evidence (name, drawn signature, consent, IP, user agent). */
+export const quoteSignatures = sqliteTable(
+  "quote_signatures",
+  {
+    id: id(),
+    orgId: orgId(),
+    quoteId: integer("quote_id")
+      .notNull()
+      .references(() => quotes.id, { onDelete: "cascade" }),
+    requestId: integer("request_id")
+      .notNull()
+      .references(() => quoteSignatureRequests.id, { onDelete: "cascade" }),
+    decision: text("decision", { enum: ["accepted", "declined"] }).notNull(),
+    signerName: text("signer_name").notNull(),
+    signerEmail: text("signer_email").notNull(),
+    /** Compact SVG path (viewBox 0 0 600 200); null when declined. */
+    signaturePath: text("signature_path"),
+    declineReason: text("decline_reason"),
+    consent: integer("consent", { mode: "boolean" }).notNull().default(false),
+    ip: text("ip"),
+    userAgent: text("user_agent"),
+    /** SHA-256 of the quote content (number, lines, totals) at signing time. */
+    documentHash: text("document_hash").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("quote_signature_request").on(t.requestId), index("quote_signature_quote").on(t.quoteId)],
+);
+
+/** Per-workspace helpdesk channel switches (live chat widget, inbound email). */
+export const helpdeskChannels = sqliteTable(
+  "helpdesk_channels",
+  {
+    id: id(),
+    orgId: orgId(),
+    emailEnabled: integer("email_enabled", { mode: "boolean" }).notNull().default(true),
+    chatEnabled: integer("chat_enabled", { mode: "boolean" }).notNull().default(false),
+    chatGreeting: text("chat_greeting"),
+    updatedAt: createdAt(),
+  },
+  (t) => [uniqueIndex("helpdesk_channels_org").on(t.orgId)],
+);
+
+/** WhatsApp Business (Meta Cloud API) connection. Secrets are encrypted; phone number id routes inbound webhooks. */
+export const whatsappConnections = sqliteTable(
+  "whatsapp_connections",
+  {
+    id: id(),
+    orgId: orgId(),
+    phoneNumberId: text("phone_number_id").notNull(),
+    /** Business number shown to agents, e.g. "+91 98765 43210". */
+    displayPhone: text("display_phone"),
+    /** Encrypted JSON: { accessToken, appSecret, verifyToken } (lib/crypto). */
+    configEnc: text("config_enc").notNull(),
+    /** SHA-256 of the verify token, to find the connection during Meta's GET handshake. */
+    verifyTokenHash: text("verify_token_hash").notNull(),
+    active: integer("active", { mode: "boolean" }).notNull().default(true),
+    updatedAt: createdAt(),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("whatsapp_org").on(t.orgId), uniqueIndex("whatsapp_phone").on(t.phoneNumberId), index("whatsapp_verify").on(t.verifyTokenHash)],
+);
+
+export const REPORT_FREQUENCIES = ["daily", "weekly", "monthly"] as const;
+
+/** Emailed KPI digest per user and workspace; sent from the daily cron. */
+export const reportSubscriptions = sqliteTable(
+  "report_subscriptions",
+  {
+    id: id(),
+    orgId: orgId(),
+    userId: integer("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    frequency: text("frequency", { enum: REPORT_FREQUENCIES }).notNull().default("weekly"),
+    /** 0 = Sunday … 6 = Saturday (weekly). */
+    weekday: integer("weekday").notNull().default(1),
+    /** 1–28 (monthly). */
+    dayOfMonth: integer("day_of_month").notNull().default(1),
+    /** JSON array of module keys to include. */
+    modules: text("modules").notNull().default("[]"),
+    active: integer("active", { mode: "boolean" }).notNull().default(true),
+    lastSentAt: integer("last_sent_at", { mode: "timestamp" }),
+    lastError: text("last_error"),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("report_subscription_user").on(t.orgId, t.userId), index("report_subscription_active").on(t.active)],
 );

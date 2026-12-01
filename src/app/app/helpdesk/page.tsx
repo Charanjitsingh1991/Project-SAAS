@@ -12,6 +12,7 @@ import { getMembers } from "@/lib/helpdesk-data";
 import { requireWorkspace } from "@/lib/tenancy";
 import { cn } from "@/lib/utils";
 import { createTicketAction } from "./actions";
+import { CHANNEL_LABEL, ChannelIcon } from "./channel-icon";
 import { HELPDESK_TABS } from "./tabs";
 
 export const metadata: Metadata = { title: "Helpdesk" };
@@ -20,15 +21,17 @@ const VIEWS = ["all", "unassigned", "mine", "overdue", "open", "pending", "on_ho
 type View = (typeof VIEWS)[number];
 const DAY = 86_400_000;
 
-export default async function HelpdeskPage({ searchParams }: { searchParams: Promise<{ q?: string; view?: string }> }) {
+export default async function HelpdeskPage({ searchParams }: { searchParams: Promise<{ q?: string; view?: string; channel?: string }> }) {
   const ws = await requireWorkspace({ module: "helpdesk" });
   const sp = await searchParams;
   const q = (sp.q ?? "").trim().slice(0, 100);
   const view: View = VIEWS.find((v) => v === sp.view) ?? "all";
+  const channel = TICKET_CHANNELS.find((c) => c === sp.channel);
   const orgId = ws.org.id;
   const nowMs = wallClock();
 
   const conds = [eq(schema.tickets.orgId, orgId)];
+  if (channel) conds.push(eq(schema.tickets.channel, channel));
   if (q) {
     const pat = `%${q}%`;
     conds.push(or(like(schema.tickets.subject, pat), like(schema.tickets.requesterName, pat), like(schema.tickets.requesterEmail, pat), like(schema.tickets.number, pat))!);
@@ -77,7 +80,10 @@ export default async function HelpdeskPage({ searchParams }: { searchParams: Pro
       return b.t.updatedAt.getTime() - a.t.updatedAt.getTime();
     });
 
-  const viewLink = (v: View) => `/app/helpdesk?${new URLSearchParams({ ...(v !== "all" ? { view: v } : {}), ...(q ? { q } : {}) }).toString()}`;
+  const link = (v: View, c: string | undefined) => `/app/helpdesk?${new URLSearchParams({ ...(v !== "all" ? { view: v } : {}), ...(c ? { channel: c } : {}), ...(q ? { q } : {}) }).toString()}`;
+  const viewLink = (v: View) => link(v, channel);
+  const channelCounts = new Map<string, number>();
+  for (const t of all) channelCounts.set(t.channel, (channelCounts.get(t.channel) ?? 0) + 1);
 
   return (
     <>
@@ -124,6 +130,17 @@ export default async function HelpdeskPage({ searchParams }: { searchParams: Pro
         </div>
       </details>
 
+      <div className="mb-3 flex flex-wrap items-center gap-2" aria-label="Filter by channel">
+        <Link href={link(view, undefined)} className={cn("inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-sm", !channel ? "border-ink bg-ink text-paper" : "border-line hover:border-ink")}>
+          All channels <span className="text-xs opacity-70">{all.length}</span>
+        </Link>
+        {TICKET_CHANNELS.filter((c) => channelCounts.has(c) || c === channel || c === "email" || c === "whatsapp" || c === "chat").map((c) => (
+          <Link key={c} href={link(view, c)} className={cn("inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-sm", channel === c ? "border-ink bg-ink text-paper" : "border-line hover:border-ink")}>
+            <ChannelIcon channel={c} className={channel === c ? "text-paper" : undefined} /> {CHANNEL_LABEL[c]} <span className="text-xs opacity-70">{channelCounts.get(c) ?? 0}</span>
+          </Link>
+        ))}
+      </div>
+
       <div className="mb-5 flex flex-wrap items-center gap-3">
         <div className="flex flex-wrap gap-2">
           {VIEWS.map((v) => (
@@ -134,6 +151,7 @@ export default async function HelpdeskPage({ searchParams }: { searchParams: Pro
         </div>
         <form className="ml-auto flex gap-2">
           {view !== "all" && <input type="hidden" name="view" value={view} />}
+          {channel && <input type="hidden" name="channel" value={channel} />}
           <input name="q" defaultValue={q} placeholder="Search subject, requester, TCK-…" aria-label="Search tickets" className="h-10 w-64 max-w-full rounded-xl border border-line bg-card px-3 text-sm outline-none focus:border-ink" />
           <button className="h-10 rounded-full border border-ink/20 px-4 text-sm hover:border-ink">Search</button>
         </form>
@@ -161,14 +179,15 @@ export default async function HelpdeskPage({ searchParams }: { searchParams: Pro
               {filtered.map(({ t, company, assignee, sla }) => (
                 <tr key={t.id} className="hover:bg-paper/50">
                   <Td className="max-w-[320px]">
-                    <Link href={`/app/helpdesk/tickets/${t.id}`} className="block font-medium hover:underline">
-                      {t.subject}
+                    <Link href={`/app/helpdesk/tickets/${t.id}`} className="flex items-center gap-2 font-medium hover:underline">
+                      <ChannelIcon channel={t.channel} />
+                      <span className="min-w-0">{t.subject}</span>
                     </Link>
                     <span className="font-mono text-xs text-ink-mute">{t.number}</span>
                   </Td>
                   <Td>
                     {t.requesterName}
-                    <span className="block text-xs text-ink-mute">{company ?? t.requesterEmail}</span>
+                    <span className="block text-xs text-ink-mute">{company ?? (t.requesterEmail || t.requesterPhone)}</span>
                   </Td>
                   <Td>
                     <StatusBadge value={t.priority} />
