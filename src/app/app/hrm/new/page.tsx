@@ -15,7 +15,7 @@ export const metadata: Metadata = { title: "Add employee" };
 export default async function NewEmployeePage() {
   const ws = await requireWorkspace({ module: "hrm" });
   const orgId = ws.org.id;
-  const [depts, mgrs, code] = await Promise.all([
+  const [depts, mgrs, code, shiftRows] = await Promise.all([
     db.select().from(schema.departments).where(eq(schema.departments.orgId, orgId)).orderBy(asc(schema.departments.name)),
     db
       .select({ id: schema.employees.id, name: schema.employees.name, designation: schema.employees.designation })
@@ -23,6 +23,7 @@ export default async function NewEmployeePage() {
       .where(and(eq(schema.employees.orgId, orgId), ne(schema.employees.status, "exited")))
       .orderBy(asc(schema.employees.name)),
     peekNumber(orgId, "employee"),
+    db.select({ id: schema.shifts.id, name: schema.shifts.name }).from(schema.shifts).where(and(eq(schema.shifts.orgId, orgId), eq(schema.shifts.active, true))).orderBy(asc(schema.shifts.name)),
   ]);
   const today = todayYmd();
   const pack = packFor(ws);
@@ -46,6 +47,7 @@ export default async function NewEmployeePage() {
           <JobFields
             departments={depts.map((d) => ({ value: d.id, label: d.name }))}
             joinDefault={today}
+            shifts={shiftRows.map((s) => ({ value: s.id, label: s.name }))}
             managers={mgrs.map((m) => ({ value: m.id, label: `${m.name} — ${m.designation}` }))}
           />
 

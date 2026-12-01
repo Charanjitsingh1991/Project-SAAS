@@ -11,6 +11,7 @@ import { addDaysYmd, formObject, todayYmd } from "@/lib/format";
 import { emitEvent } from "@/lib/integrations/events";
 import type { CountryPack } from "@/lib/countries";
 import { UAE_COMPONENT_KEYS, isValidYmd, packageFromComponents, parseEmployeeFields } from "@/lib/hrm";
+import { relinkPunches } from "@/lib/biometric-data";
 import { createChecklist } from "@/lib/hrm-data";
 import { toMinor } from "@/lib/money";
 import { nextNumber } from "@/lib/sequence";
@@ -36,6 +37,8 @@ const Job = {
   workLocation: z.string().max(120).optional(),
   joinDate: Ymd,
   probationEndDate: Ymd.optional(),
+  defaultShiftId: Id.optional(),
+  biometricId: z.string().trim().max(40).regex(/^[A-Za-z0-9._-]+$/, "Letters, digits and - . _ only.").optional(),
 };
 const SECTIONS = {
   personal: z.object(Personal),
@@ -75,7 +78,7 @@ function compensationOf(pack: CountryPack, raw: Record<string, string | undefine
 }
 
 /** Validates department/manager belong to this org, and the manager link can't form a loop. */
-async function refErrors(orgId: number, v: { departmentId?: string; managerId?: string }, selfId?: number) {
+async function refErrors(orgId: number, v: { departmentId?: string; managerId?: string; defaultShiftId?: string; biometricId?: string }, selfId?: number) {
   const errors: Record<string, string[]> = {};
   if (v.departmentId) {
     const [d] = await db
@@ -105,6 +108,14 @@ async function refErrors(orgId: number, v: { departmentId?: string; managerId?: 
         }
       }
     }
+  }
+  if (v.defaultShiftId) {
+    const [s] = await db.select({ id: schema.shifts.id }).from(schema.shifts).where(and(eq(schema.shifts.id, Number(v.defaultShiftId)), eq(schema.shifts.orgId, orgId))).limit(1);
+    if (!s) errors.defaultShiftId = ["Shift not found."];
+  }
+  if (v.biometricId) {
+    const [taken] = await db.select({ id: schema.employees.id }).from(schema.employees).where(and(eq(schema.employees.orgId, orgId), eq(schema.employees.biometricId, v.biometricId))).limit(1);
+    if (taken && taken.id !== selfId) errors.biometricId = ["Another employee already uses this biometric ID."];
   }
   return errors;
 }
@@ -160,12 +171,15 @@ export async function createEmployee(_: FormState, fd: FormData): Promise<FormSt
       workLocation: v.workLocation ?? null,
       joinDate: v.joinDate,
       probationEndDate: v.probationEndDate ?? null,
+      defaultShiftId: v.defaultShiftId ? Number(v.defaultShiftId) : null,
+      biometricId: v.biometricId ?? null,
       // India PF / metro HRA don't apply outside India.
       pfEnrolled: false,
       metro: false,
       ...comp.set,
     })
     .returning({ id: schema.employees.id });
+  await relinkPunches(orgId, row.id, v.biometricId ?? null);
   await createChecklist(orgId, row.id, "onboarding", v.joinDate);
   await logActivity(ctxOf(ws), { module: "hrm", entityType: "employee", entityId: row.id, action: "created", summary: `Added ${v.name} (${code}) as ${v.designation}` });
   await emitEvent(ctxOf(ws), "employee.created", { id: row.id, code, name: v.name, designation: v.designation, join_date: v.joinDate });
@@ -205,8 +219,11 @@ export async function updateEmployee(_: FormState, fd: FormData): Promise<FormSt
         workLocation: v.workLocation ?? null,
         joinDate: v.joinDate!,
         probationEndDate: v.probationEndDate ?? null,
+        defaultShiftId: v.defaultShiftId ? Number(v.defaultShiftId) : null,
+        biometricId: v.biometricId ?? null,
       })
       .where(and(eq(schema.employees.id, id), eq(schema.employees.orgId, orgId)));
+    if (v.biometricId && v.biometricId !== emp.biometricId) await relinkPunches(orgId, id, v.biometricId);
   } else {
     const comp = compensationOf(packFor(ws), raw);
     if ("errors" in comp) return { errors: comp.errors };
