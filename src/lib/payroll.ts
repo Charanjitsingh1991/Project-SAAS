@@ -1,4 +1,5 @@
-/** Pure payroll calculation engine (India, new tax regime FY2025-26). All amounts in minor units (paise). */
+/** Pure payroll calculation engine (India; old and new tax regimes). All amounts in minor units (paise). */
+import { EMPTY_DECLARATION, fyOfPeriod, monthlyTds, taxOnIncome, type AgeCategory, type EffectiveDeclaration, type Regime, type TdsTotals } from "./payroll-tax-in";
 import { REIMBURSEMENT_CODE, type PayslipBreakdown } from "./payroll-types";
 
 const RUPEE = 100;
@@ -9,16 +10,19 @@ export const PT_AMOUNT = 200 * RUPEE;
 export const STANDARD_DEDUCTION = 75_000 * RUPEE;
 export const REBATE_LIMIT = 12_00_000 * RUPEE;
 
-/** [upper bound of slab (rupees), rate %] */
-export const TAX_SLABS: readonly [number, number][] = [
-  [4_00_000, 0],
-  [8_00_000, 5],
-  [12_00_000, 10],
-  [16_00_000, 15],
-  [20_00_000, 20],
-  [24_00_000, 25],
-  [Infinity, 30],
-];
+/** Inputs for regime-aware monthly TDS (annual tax on the projected year, spread over the remaining months). */
+export type PayrollTaxInput = {
+  period: string; // YYYY-MM
+  regime: Regime;
+  age: AgeCategory;
+  /** Earlier months of the same FY already on payslips. */
+  ytd: TdsTotals & { tds: number };
+  /** Payslip months in `ytd`, and employed months of the FY with no payslip (see payroll-tax-in). */
+  ytdMonths?: number;
+  gapMonths?: number;
+  /** Effective declaration for this month (see payroll-declarations); null = none. */
+  decl: EffectiveDeclaration | null;
+};
 
 export type PayrollInput = {
   annualCtc: number;
@@ -29,6 +33,8 @@ export type PayrollInput = {
   bonus?: number;
   otherEarnings?: number;
   otherDeductions?: number;
+  /** Regime-aware TDS; omitted = new regime on the month's gross × 12 (no history). */
+  tax?: PayrollTaxInput;
 };
 
 export type PayrollBreakdown = {
@@ -48,20 +54,13 @@ export type PayrollBreakdown = {
   totalDeductions: number;
   net: number;
   employerCost: number;
+  /** Set when TDS came from the regime-aware projection. */
+  tdsDetail?: { regime: Regime; annualTax: number; monthsRemaining: number; projectedGross: number; alreadyDeducted: number; taxableIncome: number };
 };
 
-/** Annual tax (new regime) on annual gross, in paise, including 87A rebate and 4% cess. */
+/** Annual tax (new regime, FY 2025-26) on annual gross, in paise: 87A rebate with marginal relief, surcharge, 4% cess. */
 export function annualTax(annualGross: number): number {
-  const taxable = Math.max(0, annualGross - STANDARD_DEDUCTION);
-  if (taxable <= REBATE_LIMIT) return 0;
-  let tax = 0;
-  let lower = 0;
-  for (const [upper, rate] of TAX_SLABS) {
-    const top = upper * RUPEE;
-    if (taxable > lower) tax += ((Math.min(taxable, top) - lower) * rate) / 100;
-    lower = top;
-  }
-  return Math.round(tax * 1.04);
+  return taxOnIncome(2025, "new", "general", Math.max(0, annualGross - STANDARD_DEDUCTION)).total;
 }
 
 export function computePayroll(i: PayrollInput): PayrollBreakdown {
@@ -85,7 +84,36 @@ export function computePayroll(i: PayrollInput): PayrollBreakdown {
   const esiEmployee = esiApplies ? Math.round(gross * 0.0075) : 0;
   const esiEmployer = esiApplies ? Math.round(gross * 0.0325) : 0;
   const professionalTax = gross > PT_THRESHOLD ? PT_AMOUNT : 0;
-  const tds = Math.round(annualTax(gross * 12) / 12);
+
+  let tds: number;
+  let tdsDetail: PayrollBreakdown["tdsDetail"];
+  if (i.tax) {
+    const fullGross = Math.round(monthly);
+    const fullBasic = Math.round(monthly * 0.5);
+    const p = monthlyTds({
+      fy: fyOfPeriod(i.tax.period),
+      period: i.tax.period,
+      regime: i.tax.regime,
+      age: i.tax.age,
+      decl: i.tax.decl ?? EMPTY_DECLARATION,
+      metro: i.metro,
+      ytd: i.tax.ytd,
+      ytdMonths: i.tax.ytdMonths,
+      gapMonths: i.tax.gapMonths,
+      current: { gross, basic, hra, pf, pt: professionalTax },
+      future: {
+        gross: fullGross,
+        basic: fullBasic,
+        hra: Math.round(monthly * 0.5 * (i.metro ? 0.5 : 0.4)),
+        pf: i.pfEnrolled ? Math.round(Math.min(fullBasic, PF_WAGE_CAP) * 0.12) : 0,
+        pt: fullGross > PT_THRESHOLD ? PT_AMOUNT : 0,
+      },
+    });
+    tds = p.tds;
+    tdsDetail = { regime: i.tax.regime, annualTax: p.annual.totalTax, monthsRemaining: p.monthsRemaining, projectedGross: p.projectedGross, alreadyDeducted: p.alreadyDeducted, taxableIncome: p.annual.taxableIncome };
+  } else {
+    tds = Math.round(annualTax(gross * 12) / 12);
+  }
 
   const totalDeductions = pf + esiEmployee + professionalTax + tds + otherDeductions;
   return {
@@ -105,6 +133,7 @@ export function computePayroll(i: PayrollInput): PayrollBreakdown {
     totalDeductions,
     net: gross - totalDeductions,
     employerCost: gross + pf + esiEmployer,
+    tdsDetail,
   };
 }
 
@@ -148,6 +177,12 @@ export function lopAndPaidDays(args: {
   return { paidDays: employed - lop, lopDays: lop, daysInMonth };
 }
 
+function tdsNote(d: PayrollBreakdown["tdsDetail"]) {
+  if (!d) return "TDS estimated under the new tax regime on annualised gross.";
+  const rs = (n: number) => `₹${Math.round(n / RUPEE).toLocaleString("en-IN")}`;
+  return `TDS estimated under the ${d.regime} tax regime: projected annual tax ${rs(d.annualTax)} on taxable income ${rs(d.taxableIncome)}, less ${rs(d.alreadyDeducted)} already deducted, spread over ${d.monthsRemaining} remaining month${d.monthsRemaining === 1 ? "" : "s"}.`;
+}
+
 /** India result with the shared breakdown (claims and loan recoveries are outside gross/TDS). */
 export function computeIndiaPayslip(i: PayrollInput & { reimbursements?: number; loanDeduction?: number }) {
   const b = computePayroll(i);
@@ -174,7 +209,7 @@ export function computeIndiaPayslip(i: PayrollInput & { reimbursements?: number;
       { code: "pf_employer", label: "Employer PF (12%)", amount: b.pfEmployer, expenseAccount: "employer_contrib", liabilityAccount: "pf_payable" },
       { code: "esi_employer", label: "Employer ESI (3.25%)", amount: b.esiEmployer, expenseAccount: "employer_contrib", liabilityAccount: "pf_payable" },
     ].filter((l) => l.amount),
-    notes: ["TDS estimated under the new tax regime (FY 2025-26) on annualised gross."],
+    notes: [tdsNote(b.tdsDetail)],
   };
   return {
     ...b,

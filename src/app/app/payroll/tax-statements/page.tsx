@@ -1,59 +1,41 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { and, eq, gte, lte, sql } from "drizzle-orm";
-import { Card, EmptyState, PageHeader, Table, Td, Th } from "@/components/app/ui";
-import { db, schema } from "@/db";
+import { Badge, Card, EmptyState, PageHeader, Table, Td, Th } from "@/components/app/ui";
 import { formatMoney, todayYmd } from "@/lib/format";
-import { fyLabel, fyOf, fyPeriods } from "@/lib/statutory-in";
+import { form16Names } from "@/lib/payroll-form16";
+import { loadForm16s } from "@/lib/payroll-tax-data";
+import { fyLabel, fyOf } from "@/lib/statutory-in";
 import { packFor, requireWorkspace } from "@/lib/tenancy";
+import { payrollTabs } from "../tabs";
 
-export const metadata: Metadata = { title: "Tax statements" };
+export const metadata: Metadata = { title: "Form 16 / Form 130" };
 
 export default async function TaxStatementsPage(props: PageProps<"/app/payroll/tax-statements">) {
   const ws = await requireWorkspace({ module: "payroll" });
   if (packFor(ws).code !== "IN") notFound();
   const { fy: rawFy } = await props.searchParams;
-  const current = fyOf(todayYmd());
+  const today = todayYmd();
+  const current = fyOf(today);
   const parsed = Number(Array.isArray(rawFy) ? rawFy[0] : rawFy);
   const fy = Number.isInteger(parsed) && parsed >= 2000 && parsed <= 2100 ? parsed : current;
-  const periods = fyPeriods(fy);
   const cur = ws.org.currency;
-
-  const rows = await db
-    .select({
-      employeeId: schema.payslips.employeeId,
-      name: sql<string>`max(${schema.payslips.employeeName})`,
-      code: sql<string>`max(${schema.payslips.employeeCode})`,
-      months: sql<number>`count(*)`,
-      gross: sql<number>`coalesce(sum(${schema.payslips.gross}), 0)`,
-      tds: sql<number>`coalesce(sum(${schema.payslips.tds}), 0)`,
-    })
-    .from(schema.payslips)
-    .innerJoin(schema.payrollRuns, eq(schema.payslips.runId, schema.payrollRuns.id))
-    .where(
-      and(
-        eq(schema.payslips.orgId, ws.org.id),
-        eq(schema.payrollRuns.orgId, ws.org.id),
-        eq(schema.payrollRuns.status, "paid"),
-        gte(schema.payrollRuns.period, periods[0]),
-        lte(schema.payrollRuns.period, periods[11]),
-      ),
-    )
-    .groupBy(schema.payslips.employeeId)
-    .orderBy(sql`max(${schema.payslips.employeeCode})`);
+  const names = form16Names(fy);
+  const entries = await loadForm16s(ws.org.id, fy, today);
 
   return (
     <>
       <PageHeader
-        title="Tax statements"
-        description={`Annual salary & TDS statements for FY ${fyLabel(fy)} (April–March), built from paid payroll runs. For reference — not the official Form 16 issued via TRACES.`}
-        tabs={[
-          { href: "/app/payroll", label: "Runs" },
-          { href: "/app/payroll/loans", label: "Loans & advances" },
-          { href: "/app/payroll/settlements", label: "Final settlements" },
-          { href: "/app/payroll/tax-statements", label: "Tax statements", active: true },
-        ]}
+        title={`${names.formName} — salary TDS certificates`}
+        description={`Part A summary and Part B computation for FY ${fyLabel(fy)} (April–March), built from paid payroll runs with each employee's tax regime and verified declarations. Reference copies — download the official Part A from TRACES.`}
+        tabs={payrollTabs(ws.org.country, "tax")}
+        actions={
+          entries.length > 0 ? (
+            <Link href={`/app/payroll/tax-statements/all?fy=${fy}`} className="inline-flex h-10 items-center rounded-full bg-ink px-5 text-sm font-medium text-paper hover:bg-ink/85">
+              View / print all
+            </Link>
+          ) : undefined
+        }
       />
       <div className="mb-4 flex gap-4 text-sm">
         {[current - 2, current - 1, current].map((y) => (
@@ -63,30 +45,39 @@ export default async function TaxStatementsPage(props: PageProps<"/app/payroll/t
         ))}
       </div>
       <Card title={`FY ${fyLabel(fy)}`}>
-        {rows.length === 0 ? (
-          <EmptyState title="No paid payroll runs in this financial year">Statements appear once runs are marked paid.</EmptyState>
+        {entries.length === 0 ? (
+          <EmptyState title="No paid payroll runs in this financial year">Certificates appear once runs are marked paid.</EmptyState>
         ) : (
           <Table>
             <thead>
               <tr>
                 <Th>Employee</Th>
+                <Th>Regime</Th>
                 <Th className="text-right">Months paid</Th>
                 <Th className="text-right">Gross salary</Th>
+                <Th className="text-right">Taxable income</Th>
+                <Th className="text-right">Tax payable</Th>
                 <Th className="text-right">TDS deducted</Th>
+                <Th className="text-right">Balance</Th>
                 <Th />
               </tr>
             </thead>
             <tbody>
-              {rows.map((r) => (
-                <tr key={r.employeeId}>
+              {entries.map(({ employee, form }) => (
+                <tr key={employee.id}>
                   <Td className="font-medium">
-                    {r.name} <span className="font-mono text-xs text-ink-mute">{r.code}</span>
+                    {employee.name} <span className="font-mono text-xs text-ink-mute">{employee.code}</span>
+                    {!employee.pan && <Badge tone="rose">No PAN</Badge>}
                   </Td>
-                  <Td className="text-right tabular-nums">{Number(r.months)}</Td>
-                  <Td className="text-right tabular-nums">{formatMoney(Number(r.gross), cur)}</Td>
-                  <Td className="text-right tabular-nums">{formatMoney(Number(r.tds), cur)}</Td>
+                  <Td className="capitalize">{form.regime}</Td>
+                  <Td className="text-right tabular-nums">{form.months.length}</Td>
+                  <Td className="text-right tabular-nums">{formatMoney(form.tax.grossSalary, cur)}</Td>
+                  <Td className="text-right tabular-nums">{formatMoney(form.tax.taxableIncome, cur)}</Td>
+                  <Td className="text-right tabular-nums">{formatMoney(form.tax.totalTax, cur)}</Td>
+                  <Td className="text-right tabular-nums">{formatMoney(form.tdsDeducted, cur)}</Td>
+                  <Td className="text-right tabular-nums">{form.balance === 0 ? "—" : form.provisional ? "Provisional" : `${formatMoney(Math.abs(form.balance), cur)} ${form.balance > 0 ? "due" : "refund"}`}</Td>
                   <Td className="text-right">
-                    <Link href={`/app/payroll/tax-statements/${r.employeeId}?fy=${fy}`} className="text-sm font-medium underline-offset-4 hover:underline">
+                    <Link href={`/app/payroll/tax-statements/${employee.id}?fy=${fy}`} className="text-sm font-medium underline-offset-4 hover:underline">
                       View
                     </Link>
                   </Td>

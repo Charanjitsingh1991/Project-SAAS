@@ -4,22 +4,15 @@
  * - GPSSA pension for UAE nationals under Federal Decree-Law 57/2023 (first-time contributors from 31 Oct 2023):
  *   employee 11%; employer 12.5% (15% when the contribution salary is AED 20,000 or more; below that the
  *   government tops up 2.5%). Private-sector contribution salary is bounded AED 3,000–70,000.
- *   Abu Dhabi (ADPF) and other GCC nationals' schemes are not modelled.
+ *   ADPF (Abu Dhabi) and GCC-national schemes live in payroll-pension-ae.ts.
  * - End-of-service gratuity (Decree-Law 33/2021, Art. 51) for non-nationals: 21 days' basic per year for the first
  *   5 years, 30 days per year after, capped at 2 years' wage; daily basic wage = monthly basic / 30.
  */
+import { GPSSA, gpssaContribution, pensionContribution, type PensionScheme } from "./payroll-pension-ae";
 import type { DeductionLine, EarningLine, EmployerLine, PayslipBreakdown } from "./payroll-types";
 import { sumLines } from "./payroll-types";
 
-const AED = 100;
-export const GPSSA = {
-  employeeRate: 0.11,
-  employerRate: 0.125,
-  employerRateHigh: 0.15,
-  highThreshold: 20_000 * AED,
-  minSalary: 3_000 * AED,
-  maxSalary: 70_000 * AED,
-};
+export { GPSSA, gpssaContribution };
 
 export type UaeComponents = { basic: number; housing: number; transport: number; other: number };
 
@@ -27,6 +20,13 @@ export type UaePayrollInput = {
   /** Full-month components (before proration). */
   components: UaeComponents;
   uaeNational: boolean;
+  /** Pension scheme in force; defaults to GPSSA for UAE nationals and none for everyone else. */
+  pensionScheme?: PensionScheme;
+  /** Joining date and pay period (YYYY-MM): ADPF member generation and yearly GCC rate steps. */
+  joinDate?: string;
+  period?: string;
+  /** End-of-service gratuity accrues; defaults to every non-national. GCC nationals under their home scheme are excluded. */
+  gratuityEligible?: boolean;
   daysInMonth: number;
   paidDays: number;
   /** Completed service (days) at the end of the period, for gratuity tier selection. */
@@ -65,13 +65,6 @@ export function uaeComponents(annualPackage: number, override: Partial<UaeCompon
   const housing = Math.round(monthly * (split.housing ?? 0.25));
   const transport = Math.round(monthly * (split.transport ?? 0.1));
   return { basic, housing, transport, other: Math.round(monthly) - basic - housing - transport };
-}
-
-export function gpssaContribution(contractSalary: number) {
-  if (contractSalary <= 0) return { base: 0, employee: 0, employer: 0 };
-  const base = Math.min(Math.max(contractSalary, GPSSA.minSalary), GPSSA.maxSalary);
-  const employerRate = base >= GPSSA.highThreshold ? GPSSA.employerRateHigh : GPSSA.employerRate;
-  return { base, employee: Math.round(base * GPSSA.employeeRate), employer: Math.round(base * employerRate) };
 }
 
 /** Gratuity days earned per year of service at a given service length. */
@@ -126,21 +119,27 @@ export function computeUaePayroll(i: UaePayrollInput): UaePayrollResult {
   const gross = basic + housing + transport + other + bonus + otherEarnings;
 
   // Contribution salary = full contract salary (not prorated for unpaid days).
-  const pension = i.uaeNational ? gpssaContribution(c.basic + c.housing + c.transport + c.other) : { base: 0, employee: 0, employer: 0 };
-  const gratuityAccrual = i.uaeNational ? 0 : uaeMonthlyGratuityAccrual(c.basic, i.serviceDaysAtPeriodEnd, i.employedDays, i.daysInMonth);
+  const scheme = i.pensionScheme ?? (i.uaeNational ? "gpssa" : "none");
+  const pension = pensionContribution(scheme, c, { joinDate: i.joinDate ?? "2000-01-01", period: i.period ?? "2026-01" });
+  const gratuityEligible = i.gratuityEligible ?? !i.uaeNational;
+  const gratuityAccrual = gratuityEligible ? uaeMonthlyGratuityAccrual(c.basic, i.serviceDaysAtPeriodEnd, i.employedDays, i.daysInMonth) : 0;
+  const short = scheme === "gpssa" ? "GPSSA" : scheme === "adpf" ? "ADPF" : pension.label.replace("GCC — ", "");
+  const rate = (r: number) => `${+(r * 100).toFixed(2)}%`;
 
+  // Posted to the ledger by the shared pension_payable / employer_contrib accounts; `scheme` is informational.
   const deductions: DeductionLine[] = [
-    { code: "pension", label: "GPSSA pension (11%)", amount: pension.employee, account: "pension_payable" },
+    { code: "pension", label: `${short} pension (${rate(pension.employeeRate)})`, amount: pension.employee, account: "pension_payable", scheme },
     { code: "loan", label: "Loan / advance recovery", amount: i.loanDeduction ?? 0, account: "advances" },
     { code: "other", label: "Other deductions", amount: i.otherDeductions ?? 0, account: "other_income" },
   ].filter((l) => l.amount);
   const employer: EmployerLine[] = [
     {
       code: "pension_employer",
-      label: `Employer GPSSA (${pension.base >= GPSSA.highThreshold ? "15" : "12.5"}%)`,
+      label: `Employer ${short} (${rate(pension.employerRate)})`,
       amount: pension.employer,
       expenseAccount: "employer_contrib",
       liabilityAccount: "pension_payable",
+      scheme,
     },
     { code: "gratuity", label: "End-of-service gratuity accrual", amount: gratuityAccrual, expenseAccount: "gratuity_expense", liabilityAccount: "gratuity_provision" },
   ].filter((l) => l.amount);
@@ -148,12 +147,17 @@ export function computeUaePayroll(i: UaePayrollInput): UaePayrollResult {
   const totalDeductions = sumLines(deductions);
   const notes = [
     "No personal income tax in the UAE.",
-    i.uaeNational
-      ? `GPSSA on contribution salary ${(pension.base / AED).toLocaleString("en-AE")} AED (bounded 3,000–70,000).`
-      : `Gratuity accrues at ${uaeGratuityDaysPerYear(i.serviceDaysAtPeriodEnd)} days' basic per year of service.`,
-  ];
+    scheme !== "none" ? pension.note : null,
+    gratuityEligible ? `Gratuity accrues at ${uaeGratuityDaysPerYear(i.serviceDaysAtPeriodEnd)} days' basic per year of service.` : null,
+  ].filter((n): n is string => !!n);
   return {
-    breakdown: { earnings, deductions, employer, notes },
+    breakdown: {
+      earnings,
+      deductions,
+      employer,
+      notes,
+      pension: scheme === "none" ? undefined : { scheme, base: pension.base, employee: pension.employee, employer: pension.employer },
+    },
     basic,
     housing,
     transport,

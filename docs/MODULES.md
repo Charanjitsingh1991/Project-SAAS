@@ -16,7 +16,7 @@ Most suites (Zoho, Odoo, SAP B1, Keka, Freshworks) are separate apps glued toget
    - Leave **approved** → attendance marked "leave" → payroll loss-of-pay (HRM → Payroll).
 2. **One double-entry ledger.** Every money event posts balanced journal lines (Σ debit = Σ credit). Voids create reversing entries; nothing is silently deleted. The P&L, balance sheet and trial balance always reconcile.
 3. **Money is exact.** All amounts are stored as integer **minor units** (paise/cents). Tax is computed per line and rounded once.
-4. **Transparent compliance.** Payroll shows every statutory calculation (PF, ESI, PT, TDS under the new regime) line by line, so it can be audited.
+4. **Transparent compliance.** Payroll shows every statutory calculation (PF, ESI, PT, TDS under the employee's chosen regime; GPSSA, ADPF and GCC pensions in the UAE) line by line, so it can be audited.
 5. **Fast everywhere.** ⌘K / Ctrl-K command palette searches every module. Drag-and-drop boards (pipeline, tasks). Inline status changes. CSV export on every list.
 6. **Self-service.** Every employee gets "My space": check in/out, leave balance and requests, payslips, tasks, timesheet.
 7. **Accountable.** An activity log records who did what, shown on the overview and on records.
@@ -70,16 +70,23 @@ Conventions: every table has `org_id` and every query filters by it. Every actio
    - **PF:** employee 12% of Basic, capped at a ₹15,000 basic wage (max ₹1,800); employer the same. Only if PF enrolled.
    - **ESI:** if monthly gross ≤ ₹21,000, employee 0.75% and employer 3.25% of gross.
    - **Professional Tax:** ₹200 if gross > ₹15,000, otherwise ₹0.
-   - **TDS, new regime FY 2025-26:**
-     - Annual taxable = (monthly gross × 12) − ₹75,000 standard deduction.
-     - Slabs: 0–4L 0%, 4–8L 5%, 8–12L 10%, 12–16L 15%, 16–20L 20%, 20–24L 25%, >24L 30%.
-     - Section 87A rebate: no tax if taxable ≤ ₹12L.
-     - Plus 4% cess. Monthly TDS = annual / 12.
+   - **TDS (s.192), new or old regime, per employee per financial year** (`payroll-tax-in.ts`; FY 2025-26 and FY 2026-27 are configured — add a year by extending `TAX_YEARS`):
+     - Each month: projected annual tax (earlier payslips of the FY + this month + the recurring salary for the months left) minus TDS already deducted, divided by the months left. A mid-year change in declarations or pay re-spreads the balance and March settles the exact annual tax. One-off bonuses are taxed once, not projected. If payroll started mid-year, the missing earlier months are assumed at the steady rate (no opening balances are modelled).
+     - **New regime (default):** slabs 0–4L 0%, 4–8L 5%, 8–12L 10%, 12–16L 15%, 16–20L 20%, 20–24L 25%, >24L 30%; standard deduction ₹75,000; s.87A rebate up to ₹60,000 for taxable income ≤ ₹12L, with marginal relief just above; only employer NPS 80CCD(2) (14% of basic) is allowed besides the standard deduction.
+     - **Old regime:** slabs 0–2.5L 0%, 2.5–5L 5%, 5–10L 20%, >10L 30% (senior 3L and super-senior 5L exemption limits from the date of birth); standard deduction ₹50,000; s.87A rebate ₹12,500 for taxable income ≤ ₹5L (no marginal relief); professional tax; HRA exemption (least of HRA received, rent − 10% of basic, 50%/40% of basic — 50% cities are the four metros, plus Bengaluru, Hyderabad, Pune and Ahmedabad from FY 2026-27); LTA; home-loan interest 24(b) up to ₹2L; Chapter VI-A: 80C ₹1.5L (own PF counts), 80CCD(1B) ₹50k, 80CCD(2) 10% of basic, 80D (₹25k/₹50k self and parents, senior limits), 80E, 80G.
+     - Both regimes: surcharge 10/15/25% (37% above ₹5Cr, old regime only) with marginal relief, 4% cess, tax rounded to ₹10 (ss.288A/288B). Estimates for review, not tax advice.
    - **Other deductions:** manual adjustment.
+   - **Investment declarations (India):** Payroll → Declarations. Employees (and HR/finance for anyone) choose the regime and declare 80C, NPS, 80D, rent/HRA, home-loan interest, 80E, 80G and LTA for a financial year. Status moves *declared → proof submitted → verified by HR*. TDS uses declared amounts until the proof deadline and HR-verified amounts afterwards (window dates per FY are editable). Employees reach their own form from their payslip page or `/app/payroll/declarations`. Regimes can also be set per employee under Payroll → Employee settings.
+   - **UAE pension schemes** (`payroll-pension-ae.ts`; set per employee under Employee settings, suggested from nationality and work emirate):
+     - **GPSSA** (UAE nationals outside Abu Dhabi): 11% employee, 12.5% employer (15% from AED 20,000), bounded AED 3,000–70,000.
+     - **ADPF** (UAE nationals in Abu Dhabi): 15% employer; 11% employee for members from 31 Oct 2023 (cap AED 100,000), 5% for earlier members (cap AED 150,000).
+     - **GCC nationals** (unified extension, home-country rates; the UAE employer pays at most what it pays for a UAE national and the employee pays the rest): Saudi GOSI 9% + 9% on basic + housing (cap SAR 45,000); Kuwait PIFSS 11% employer, 7.5% (+2.5% on the first KWD 1,500) employee, cap KWD 2,750; Bahrain SIO 7% employee, employer 15% (2026) → 16% (2027) → 17% (2028); cap BHD 4,000; Oman SPF 7.5% + 11% (cap OMR 3,000); Qatar GRSIA 7% + 14% on basic + housing (housing up to QAR 6,000, cap QAR 100,000). GCC nationals accrue no UAE gratuity.
+     - Pension lines post through the shared `pension_payable` / `employer_contrib` accounts; **Pension report** (`/app/payroll/pension-report`, CSV at `/api/payroll/pension-report`) lists contributions per scheme for each month.
 5. **Review screen:** edit bonus / other earnings / other deductions per payslip while in draft, with live recalculation. Totals: gross, deductions, net, employer cost.
 6. **Approve** locks it; **Mark paid** posts the salary journal and creates an expense record (category Salaries, source payroll). A paid run cannot be edited or deleted. Delete is allowed only for drafts.
 7. **Payslip page:** printable, with earnings / deductions breakdown, employer contributions, paid / LOP days and net in words. Visible to payroll roles and to the employee themselves.
 8. **Statutory summary per run:** PF (employee + employer), ESI, PT and TDS totals for challans. CSV export of the bank-transfer list.
+9. **Form 16 / Form 130 (India):** Payroll → Form 16 builds a printable Part A summary (quarter-wise TDS, employer TAN/PAN, employee PAN) and Part B (gross salary, section 10 exemptions, standard deduction, Chapter VI-A, taxable income, tax, rebate, surcharge, cess, TDS deducted) per employee and FY from paid runs, with a bulk view that prints one certificate per page. It is a reference copy: the official Part A comes only from TRACES. From FY 2026-27 the form is titled Form 130 (Income-tax Act 2025).
 
 ## 3. CRM
 **Data:** companies, contacts, deals, crm_activities.
