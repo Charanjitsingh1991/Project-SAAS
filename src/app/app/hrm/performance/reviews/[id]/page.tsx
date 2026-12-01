@@ -7,8 +7,11 @@ import { ActionButton, ActionForm, Select, SubmitButton, Textarea } from "@/comp
 import { Card, PageHeader, StatusBadge } from "@/components/app/ui";
 import { db, schema } from "@/db";
 import { formatDate, todayYmd } from "@/lib/format";
+import { formatMetric } from "@/lib/okrs";
+import { loadEmployeeOkrs } from "@/lib/okrs-data";
 import { goalSummary, RATING_LABELS } from "@/lib/performance";
 import { hrmTabs } from "../../../tabs";
+import { Bar } from "../../../goals/_components/okr-parts";
 import { ProgressCell } from "../../_components/progress";
 import { deleteReview, reopenReview, saveManagerReview, submitSelfReview } from "../../actions";
 import { liveGoalStatus, loadEmployee, loadReview, requirePerformance, reviewRoles } from "../../data";
@@ -27,7 +30,7 @@ export default async function ReviewPage({ params }: { params: Promise<{ id: str
   if (!roles.canView) notFound();
 
   const today = todayYmd();
-  const [emp, reviewer, goals] = await Promise.all([
+  const [emp, reviewer, goals, okrs] = await Promise.all([
     loadEmployee(orgId, r.employeeId),
     r.reviewerId ? loadEmployee(orgId, r.reviewerId) : null,
     db
@@ -35,6 +38,7 @@ export default async function ReviewPage({ params }: { params: Promise<{ id: str
       .from(schema.goals)
       .where(and(eq(schema.goals.orgId, orgId), eq(schema.goals.employeeId, r.employeeId), eq(schema.goals.cycle, r.cycle)))
       .orderBy(asc(schema.goals.dueDate)),
+    loadEmployeeOkrs(orgId, r.employeeId, r.cycle),
   ]);
   if (!emp) notFound();
   const live = goals.map((g) => ({ ...g, live: liveGoalStatus(g, today) }));
@@ -146,6 +150,34 @@ export default async function ReviewPage({ params }: { params: Promise<{ id: str
                   ))}
                 </ul>
               </>
+            )}
+          </Card>
+          <Card title={`OKRs · ${r.cycle}`} actions={<Link href={`/app/hrm/goals?cycle=${encodeURIComponent(r.cycle)}`} className="text-xs text-ink-soft hover:text-ink">Open →</Link>}>
+            {okrs.length === 0 ? (
+              <p className="text-sm text-ink-soft">No objectives or key results owned in this cycle.</p>
+            ) : (
+              <ul className="space-y-4">
+                {okrs.map((o) => (
+                  <li key={o.id}>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <p className="text-sm font-medium">{o.title}</p>
+                      {o.status && <StatusBadge value={o.progress >= 100 ? "done" : o.status} />}
+                    </div>
+                    <Bar value={o.progress} />
+                    <ul className="mt-2 space-y-1 text-xs text-ink-soft">
+                      {o.krs.map((k) => (
+                        <li key={k.id} className="flex items-center justify-between gap-2">
+                          <span>{k.title}</span>
+                          <span className="whitespace-nowrap font-mono">
+                            {formatMetric(k.currentValue)}/{formatMetric(k.targetValue)}
+                            {k.unit ? ` ${k.unit}` : ""} · {k.progress}%
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </li>
+                ))}
+              </ul>
             )}
           </Card>
           {p.isHr && (

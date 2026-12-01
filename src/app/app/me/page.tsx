@@ -12,10 +12,12 @@ import { EXPENSE_CATEGORIES } from "@/lib/accounting";
 import { CLAIM_TONE, claimCategoryLabel, claimTaxOptions, myClaims } from "@/lib/claims";
 import { monthRange } from "@/lib/hrm";
 import { leaveBalances, resolveMyEmployee } from "@/lib/hrm-data";
+import { openOvernightRow } from "@/lib/shifts-data";
 import { hasFeature, packFor, planModules, requireWorkspace, type ActiveWorkspace } from "@/lib/tenancy";
 import { MiniCalendar } from "../hrm/_components/mini-calendar";
 import { DocumentList, listDocuments } from "../hrm/[id]/documents-tab";
 import { RegularizationCard, TeamApprovals } from "./team-approvals";
+import { MyOkrs, MyRoster, MySurveys } from "./_widgets";
 import { applyMyLeave, cancelMyLeave, checkIn, checkOut, submitMyClaim, withdrawMyClaim } from "./actions";
 
 export const metadata: Metadata = { title: "My space" };
@@ -71,6 +73,8 @@ export default async function MySpacePage({ searchParams }: { searchParams: Prom
 
   const myDocs = await listDocuments(orgId, emp.id);
   const todayRow = att.find((a) => a.date === today);
+  const overnightOpen = todayRow?.checkIn ? null : await openOvernightRow(orgId, emp.id, today);
+  const hrmOn = planModules(ws).includes("hrm");
   const present = att.filter((a) => a.status === "present" || a.status === "wfh").length;
   const activeBalances = balances.filter((b) => b.type.active);
 
@@ -130,12 +134,13 @@ export default async function MySpacePage({ searchParams }: { searchParams: Prom
 
         <Card title={`Today · ${formatDate(today)}`}>
           <div className="mb-4 flex flex-wrap items-center gap-3 text-sm">
-            {todayRow ? <StatusBadge value={todayRow.status} /> : <Badge>not checked in</Badge>}
+            {overnightOpen ? <Badge tone="lilac">overnight shift in progress</Badge> : todayRow ? <StatusBadge value={todayRow.status} /> : <Badge>not checked in</Badge>}
+            {overnightOpen && <span>In <strong>{overnightOpen.checkIn}</strong> yesterday</span>}
             {todayRow?.checkIn && <span>In <strong>{todayRow.checkIn}</strong></span>}
             {todayRow?.checkOut && <span>Out <strong>{todayRow.checkOut}</strong></span>}
           </div>
           <div className="flex flex-wrap gap-3">
-            {!todayRow?.checkIn && (
+            {!todayRow?.checkIn && !overnightOpen && (
               <>
                 <ActionForm action={checkIn} resetOnSuccess={false}>
                   <input type="hidden" name="mode" value="present" />
@@ -147,7 +152,7 @@ export default async function MySpacePage({ searchParams }: { searchParams: Prom
                 </ActionForm>
               </>
             )}
-            {todayRow?.checkIn && !todayRow.checkOut && (
+            {((todayRow?.checkIn && !todayRow.checkOut) || overnightOpen) && (
               <ActionForm action={checkOut} resetOnSuccess={false}>
                 <SubmitButton>Check out</SubmitButton>
               </ActionForm>
@@ -156,6 +161,13 @@ export default async function MySpacePage({ searchParams }: { searchParams: Prom
           </div>
         </Card>
       </div>
+
+      {hrmOn && (
+        <div className="mt-6 grid gap-6 lg:grid-cols-2">
+          <MyRoster ws={ws} emp={emp} today={today} />
+          <MySurveys orgId={orgId} emp={emp} today={today} />
+        </div>
+      )}
 
       <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {activeBalances.slice(0, 3).map((b) => (
@@ -227,6 +239,8 @@ export default async function MySpacePage({ searchParams }: { searchParams: Prom
           )}
         </Card>
       </div>
+
+      {hrmOn && hasFeature(ws, "performance") && <MyOkrs orgId={orgId} empId={emp.id} today={today} />}
 
       {sp.error && <p role="alert" className="mt-6 rounded-xl bg-signal/10 px-4 py-3 text-sm text-signal">{sp.error}</p>}
       <TeamApprovals orgId={orgId} managerId={emp.id} today={today} />

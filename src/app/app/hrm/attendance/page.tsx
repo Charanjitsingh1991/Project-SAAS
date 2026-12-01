@@ -3,16 +3,19 @@ import Link from "next/link";
 import { and, asc, desc, eq, gte, lte } from "drizzle-orm";
 import { CheckCheck } from "lucide-react";
 import { ActionButton } from "@/components/app/forms";
-import { Card, EmptyState, PageHeader, StatusBadge } from "@/components/app/ui";
+import { Badge, Card, EmptyState, PageHeader, StatusBadge, type Tone } from "@/components/app/ui";
 import { db, schema } from "@/db";
 import { addDaysYmd, formatDate, todayYmd } from "@/lib/format";
 import { YM_RE, dayOfWeek, isValidYmd, isWeekend, monthRange, shiftMonth, summarizeAttendance } from "@/lib/hrm";
 import { unpaidLeaveByRequest } from "@/lib/hrm-data";
+import { formatMinutes } from "@/lib/shifts";
 import { weekendOf } from "@/lib/countries";
 import { requireWorkspace } from "@/lib/tenancy";
 import { cn } from "@/lib/utils";
 import { decideRegularizationAction, markAllPresent, saveAttendance } from "../attendance-actions";
 import { ATT_BG, ATT_LEGEND } from "../_components/mini-calendar";
+import { BiometricView } from "./_biometric";
+import { ReportView } from "./_report";
 import { hrmTabs } from "../tabs";
 
 export const metadata: Metadata = { title: "Attendance" };
@@ -20,12 +23,14 @@ export const metadata: Metadata = { title: "Attendance" };
 const CODE: Record<string, string> = { present: "P", absent: "A", half_day: "½", leave: "L", holiday: "H", wfh: "W" };
 const WD = ["S", "M", "T", "W", "T", "F", "S"];
 
-export default async function AttendancePage({ searchParams }: { searchParams: Promise<{ month?: string; view?: string; date?: string; error?: string }> }) {
+export default async function AttendancePage({ searchParams }: { searchParams: Promise<{ month?: string; view?: string; date?: string; error?: string; from?: string; to?: string; department?: string }> }) {
   const ws = await requireWorkspace({ module: "hrm" });
   const sp = await searchParams;
   const today = todayYmd();
   const daily = sp.view === "day";
   const requests = sp.view === "requests";
+  const report = sp.view === "report";
+  const biometric = sp.view === "biometric";
   const date = isValidYmd(sp.date) ? sp.date : today;
   const month = sp.month && YM_RE.test(sp.month) ? sp.month : today.slice(0, 7);
 
@@ -33,11 +38,11 @@ export default async function AttendancePage({ searchParams }: { searchParams: P
     <>
       <PageHeader
         title="Attendance"
-        description="Monthly register with loss-of-pay totals, and a daily view to mark attendance."
+        description="Monthly register, daily marking with shift variance, punctuality reports and biometric device sync."
         tabs={hrmTabs(ws, "attendance")}
         actions={
           <div className="flex gap-1 text-sm">
-            <Link href={`/app/hrm/attendance?month=${daily ? date.slice(0, 7) : month}`} className={cn("rounded-full border px-4 py-1.5", !daily && !requests ? "border-ink bg-ink text-paper" : "border-line hover:border-ink")}>
+            <Link href={`/app/hrm/attendance?month=${daily ? date.slice(0, 7) : month}`} className={cn("rounded-full border px-4 py-1.5", !daily && !requests && !report && !biometric ? "border-ink bg-ink text-paper" : "border-line hover:border-ink")}>
               Register
             </Link>
             <Link href={`/app/hrm/attendance?view=day&date=${daily ? date : today}`} className={cn("rounded-full border px-4 py-1.5", daily ? "border-ink bg-ink text-paper" : "border-line hover:border-ink")}>
@@ -46,11 +51,21 @@ export default async function AttendancePage({ searchParams }: { searchParams: P
             <Link href="/app/hrm/attendance?view=requests" className={cn("rounded-full border px-4 py-1.5", requests ? "border-ink bg-ink text-paper" : "border-line hover:border-ink")}>
               Regularisation requests
             </Link>
+            <Link href="/app/hrm/attendance?view=report" className={cn("rounded-full border px-4 py-1.5", report ? "border-ink bg-ink text-paper" : "border-line hover:border-ink")}>
+              Report
+            </Link>
+            <Link href="/app/hrm/attendance?view=biometric" className={cn("rounded-full border px-4 py-1.5", biometric ? "border-ink bg-ink text-paper" : "border-line hover:border-ink")}>
+              Biometric
+            </Link>
           </div>
         }
       />
       {sp.error && <p role="alert" className="mb-4 rounded-xl bg-signal/10 px-4 py-3 text-sm text-signal">{sp.error}</p>}
-      {requests ? (
+      {report ? (
+        <ReportView orgId={ws.org.id} params={sp} />
+      ) : biometric ? (
+        <BiometricView orgId={ws.org.id} />
+      ) : requests ? (
         <Requests orgId={ws.org.id} />
       ) : daily ? (
         <Daily orgId={ws.org.id} weekend={weekendOf(ws.org)} date={date} today={today} />
@@ -219,11 +234,13 @@ async function Register({ orgId, weekend, month, today }: { orgId: number; weeke
 }
 
 async function Daily({ orgId, weekend, date, today }: { orgId: number; weekend: number[]; date: string; today: string }) {
-  const [emps, rows, hol] = await Promise.all([
+  const [emps, rows, hol, shiftRows] = await Promise.all([
     db.select().from(schema.employees).where(and(eq(schema.employees.orgId, orgId), lte(schema.employees.joinDate, date))).orderBy(asc(schema.employees.name)),
     db.select().from(schema.attendance).where(and(eq(schema.attendance.orgId, orgId), eq(schema.attendance.date, date))),
     db.select().from(schema.holidays).where(and(eq(schema.holidays.orgId, orgId), eq(schema.holidays.date, date), eq(schema.holidays.optional, false))).limit(1),
+    db.select().from(schema.shifts).where(eq(schema.shifts.orgId, orgId)),
   ]);
+  const shiftById = new Map(shiftRows.map((s) => [s.id, s]));
   const people = emps.filter((e) => e.status !== "exited" || !e.exitDate || e.exitDate >= date);
   const byEmp = new Map(rows.map((r) => [r.employeeId, r]));
   const off = isWeekend(date, weekend) ? "Weekend" : hol[0] ? `Holiday — ${hol[0].name}` : null;
@@ -270,7 +287,20 @@ async function Daily({ orgId, weekend, date, today }: { orgId: number; weekend: 
                     <input type="hidden" name="date" value={date} />
                     <span className="text-sm">
                       <span className="font-medium">{e.name}</span>
-                      <span className="block font-mono text-[10px] text-ink-mute">{e.code}{r?.leaveRequestId ? " · from leave request" : ""}</span>
+                      <span className="block font-mono text-[10px] text-ink-mute">
+                        {e.code}
+                        {r?.leaveRequestId ? " · from leave request" : ""}
+                        {r?.source === "biometric" ? " · biometric" : ""}
+                      </span>
+                      {r && (r.shiftId || r.workedMinutes !== null) && (
+                        <span className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px]">
+                          {r.shiftId && shiftById.get(r.shiftId) && <Badge tone={shiftById.get(r.shiftId)!.color as Tone}>{shiftById.get(r.shiftId)!.name}</Badge>}
+                          {r.lateMinutes > 0 && <span className="rounded-full bg-butter px-1.5 py-0.5">late {formatMinutes(r.lateMinutes)}</span>}
+                          {r.earlyMinutes > 0 && <span className="rounded-full bg-peach px-1.5 py-0.5">early {formatMinutes(r.earlyMinutes)}</span>}
+                          {r.overtimeMinutes > 0 && <span className="rounded-full bg-mint px-1.5 py-0.5">OT {formatMinutes(r.overtimeMinutes)}</span>}
+                          {r.workedMinutes !== null && <span className="text-ink-mute">{formatMinutes(r.workedMinutes)} worked</span>}
+                        </span>
+                      )}
                     </span>
                     <select name="status" defaultValue={r?.status ?? ""} aria-label={`Status for ${e.name}`} className="h-9 rounded-xl border border-line bg-paper/60 px-2 text-sm capitalize">
                       <option value="">— not marked —</option>

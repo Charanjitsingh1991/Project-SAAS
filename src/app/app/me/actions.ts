@@ -8,6 +8,7 @@ import { ctxOf } from "@/lib/activity";
 import type { FormState } from "@/lib/definitions";
 import { parseClaim, submitClaim, withdrawClaim } from "@/lib/claims";
 import { formatMoney, formObject, todayYmd } from "@/lib/format";
+import { openOvernightRow } from "@/lib/shifts-data";
 import { hhmm } from "@/lib/hrm";
 import { authorizeDecision, decideLeave, decideRegularization, resolveMyEmployee, submitLeave, submitRegularization, upsertAttendance } from "@/lib/hrm-data";
 import { notifyLeaveDecided, notifyLeaveSubmitted, notifyRegularizationDecided, notifyRegularizationSubmitted } from "@/lib/notify";
@@ -35,7 +36,7 @@ export async function checkIn(_: FormState, fd: FormData): Promise<FormState> {
   if (row?.status === "leave") return { message: "You're on approved leave today." };
   if (row?.checkIn) return { message: `Already checked in at ${row.checkIn}.` };
   const time = hhmm(new Date(), tz(ws));
-  await upsertAttendance(ws.org.id, emp.id, date, { status: fd.get("mode") === "wfh" ? "wfh" : "present", checkIn: time, note: row?.note });
+  await upsertAttendance(ws.org.id, emp.id, date, { status: fd.get("mode") === "wfh" ? "wfh" : "present", checkIn: time, note: row?.note, source: "self" });
   refresh();
   return { ok: true, message: `Checked in at ${time}.` };
 }
@@ -43,20 +44,23 @@ export async function checkIn(_: FormState, fd: FormData): Promise<FormState> {
 export async function checkOut(): Promise<FormState> {
   const { ws, emp } = await me();
   if (!emp) return { message: "Your profile isn't linked to an active employee record." };
-  const date = todayYmd();
-  const [row] = await db
-    .select()
-    .from(schema.attendance)
-    .where(and(eq(schema.attendance.orgId, ws.org.id), eq(schema.attendance.employeeId, emp.id), eq(schema.attendance.date, date)))
-    .limit(1);
+  const today = todayYmd();
+  const load = (date: string) =>
+    db
+      .select()
+      .from(schema.attendance)
+      .where(and(eq(schema.attendance.orgId, ws.org.id), eq(schema.attendance.employeeId, emp.id), eq(schema.attendance.date, date)))
+      .limit(1);
+  let [row] = await load(today);
+  // Overnight shift: the check-in was recorded yesterday and the shift is still running.
+  if (!row?.checkIn) {
+    row = (await openOvernightRow(ws.org.id, emp.id, today)) ?? row;
+  }
   if (!row?.checkIn) return { message: "Check in first." };
   if (row.checkOut) return { message: `Already checked out at ${row.checkOut}.` };
   const time = hhmm(new Date(), tz(ws));
-  if (time < row.checkIn) return { message: "Check-out can't be earlier than check-in." };
-  await db
-    .update(schema.attendance)
-    .set({ checkOut: time })
-    .where(and(eq(schema.attendance.id, row.id), eq(schema.attendance.orgId, ws.org.id)));
+  if (row.date === today && time < row.checkIn) return { message: "Check-out can't be earlier than check-in." };
+  await upsertAttendance(ws.org.id, emp.id, row.date, { status: row.status, checkIn: row.checkIn, checkOut: time, note: row.note, source: row.source });
   refresh();
   return { ok: true, message: `Checked out at ${time}.` };
 }

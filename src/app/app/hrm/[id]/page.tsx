@@ -48,13 +48,14 @@ export default async function EmployeePage({ params, searchParams }: { params: P
   const alerts = emp.status === "exited" ? [] : expiryAlerts(pack.hr.employeeFields, emp, today);
   const masked = pack.hr.employeeFields.filter((f) => f.sensitive && emp[f.key]).map((f) => `${f.label} ${maskId(emp[f.key])}`);
 
-  const [depts, people] = await Promise.all([
+  const [depts, people, shiftRows] = await Promise.all([
     db.select().from(schema.departments).where(eq(schema.departments.orgId, orgId)).orderBy(asc(schema.departments.name)),
     db
       .select({ id: schema.employees.id, name: schema.employees.name, designation: schema.employees.designation, userId: schema.employees.userId })
       .from(schema.employees)
       .where(and(eq(schema.employees.orgId, orgId), ne(schema.employees.status, "exited")))
       .orderBy(asc(schema.employees.name)),
+    db.select({ id: schema.shifts.id, name: schema.shifts.name }).from(schema.shifts).where(and(eq(schema.shifts.orgId, orgId), eq(schema.shifts.active, true))).orderBy(asc(schema.shifts.name)),
   ]);
   const dept = depts.find((d) => d.id === emp.departmentId);
   const manager = people.find((p) => p.id === emp.managerId) ?? (emp.managerId ? (await db.select({ id: schema.employees.id, name: schema.employees.name, designation: schema.employees.designation, userId: schema.employees.userId }).from(schema.employees).where(and(eq(schema.employees.id, emp.managerId), eq(schema.employees.orgId, orgId))).limit(1))[0] : undefined);
@@ -187,6 +188,7 @@ export default async function EmployeePage({ params, searchParams }: { params: P
             <JobFields
               e={emp}
               departments={depts.map((d) => ({ value: d.id, label: d.name }))}
+              shifts={shiftRows.map((s) => ({ value: s.id, label: s.name }))}
               managers={people.filter((p) => p.id !== emp.id).map((p) => ({ value: p.id, label: `${p.name} — ${p.designation}` }))}
             />
             <SubmitButton>Save job details</SubmitButton>

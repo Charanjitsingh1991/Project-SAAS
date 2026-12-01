@@ -214,9 +214,13 @@ export const employees = sqliteTable(
     iban: text("iban"),
     bankName: text("bank_name"),
     bankRoutingCode: text("bank_routing_code"),
+    /** Device user ID (PIN) on biometric attendance terminals; unique per workspace. */
+    biometricId: text("biometric_id"),
+    /** Shift used on working days when no roster entry exists (references shifts.id). */
+    defaultShiftId: integer("default_shift_id"),
     createdAt: createdAt(),
   },
-  (t) => [index("employees_org").on(t.orgId), uniqueIndex("employee_org_code").on(t.orgId, t.code)],
+  (t) => [index("employees_org").on(t.orgId), uniqueIndex("employee_org_code").on(t.orgId, t.code), uniqueIndex("employee_org_biometric").on(t.orgId, t.biometricId)],
 );
 
 export const onboardingTasks = sqliteTable(
@@ -303,6 +307,14 @@ export const attendance = sqliteTable(
     note: text("note"),
     /** Set when the row was created by an approved leave request. */
     leaveRequestId: integer("leave_request_id"),
+    /** Shift in force that day and the variance against it, in minutes (see lib/shifts.ts). */
+    shiftId: integer("shift_id"),
+    lateMinutes: integer("late_minutes").notNull().default(0),
+    earlyMinutes: integer("early_minutes").notNull().default(0),
+    overtimeMinutes: integer("overtime_minutes").notNull().default(0),
+    workedMinutes: integer("worked_minutes"),
+    /** How check-in/out got recorded: manual register, self check-in, or a biometric/API/CSV punch. */
+    source: text("source", { enum: ["manual", "self", "biometric"] }).notNull().default("manual"),
   },
   (t) => [uniqueIndex("attendance_emp_date").on(t.employeeId, t.date), index("attendance_org_date").on(t.orgId, t.date)],
 );
@@ -1701,4 +1713,243 @@ export const aiQueries = sqliteTable(
     createdAt: createdAt(),
   },
   (t) => [index("ai_queries_org_created").on(t.orgId, t.createdAt)],
+);
+
+// --- HRM completion ---
+
+/* Shifts & rosters */
+export const shifts = sqliteTable(
+  "shifts",
+  {
+    id: id(),
+    orgId: orgId(),
+    name: text("name").notNull(),
+    startTime: text("start_time").notNull(), // HH:MM
+    endTime: text("end_time").notNull(), // HH:MM; earlier than start for overnight shifts
+    breakMinutes: integer("break_minutes").notNull().default(0),
+    graceMinutes: integer("grace_minutes").notNull().default(0),
+    overnight: integer("overnight", { mode: "boolean" }).notNull().default(false),
+    color: text("color").notNull().default("sky"),
+    active: integer("active", { mode: "boolean" }).notNull().default(true),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("shifts_org_name").on(t.orgId, t.name)],
+);
+
+/** One roster cell: the shift an employee works on a date (null shift = day off). */
+export const shiftAssignments = sqliteTable(
+  "shift_assignments",
+  {
+    id: id(),
+    orgId: orgId(),
+    employeeId: integer("employee_id")
+      .notNull()
+      .references(() => employees.id, { onDelete: "cascade" }),
+    date: text("date").notNull(),
+    shiftId: integer("shift_id").references(() => shifts.id, { onDelete: "cascade" }),
+    published: integer("published", { mode: "boolean" }).notNull().default(false),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("shift_assign_emp_date").on(t.employeeId, t.date), index("shift_assign_org_date").on(t.orgId, t.date)],
+);
+
+/* Biometric attendance */
+export const attendanceDevices = sqliteTable(
+  "attendance_devices",
+  {
+    id: id(),
+    orgId: orgId(),
+    name: text("name").notNull(),
+    /** Terminal serial number: how ZKTeco/eSSL ADMS pushes identify the workspace (globally unique). */
+    serialNumber: text("serial_number").notNull(),
+    /** SHA-256 of the Bearer secret for the JSON push API; the secret itself is shown once. */
+    secretHash: text("secret_hash").notNull(),
+    secretHint: text("secret_hint").notNull().default(""),
+    /** Last ATTLOG stamp reported by the terminal, echoed back in the handshake. */
+    attlogStamp: text("attlog_stamp"),
+    lastSeenAt: integer("last_seen_at", { mode: "timestamp" }),
+    lastIp: text("last_ip"),
+    active: integer("active", { mode: "boolean" }).notNull().default(true),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("attendance_devices_serial").on(t.serialNumber), uniqueIndex("attendance_devices_secret").on(t.secretHash), index("attendance_devices_org").on(t.orgId)],
+);
+
+/** Raw punch log. punchTime is wall-clock "YYYY-MM-DD HH:MM:SS" in the workspace timezone; deduped per device + PIN + time. */
+export const attendancePunches = sqliteTable(
+  "attendance_punches",
+  {
+    id: id(),
+    orgId: orgId(),
+    deviceId: integer("device_id")
+      .notNull()
+      .references(() => attendanceDevices.id, { onDelete: "cascade" }),
+    pin: text("pin").notNull(),
+    /** Resolved from employees.biometricId at ingest; null while the PIN is unmapped. */
+    employeeId: integer("employee_id").references(() => employees.id, { onDelete: "set null" }),
+    punchTime: text("punch_time").notNull(),
+    state: integer("state"),
+    verifyMode: integer("verify_mode"),
+    source: text("source", { enum: ["adms", "api", "csv"] }).notNull().default("adms"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("attendance_punch_dedup").on(t.deviceId, t.pin, t.punchTime),
+    index("attendance_punch_emp").on(t.orgId, t.employeeId, t.punchTime),
+    index("attendance_punch_device").on(t.deviceId, t.createdAt),
+  ],
+);
+
+/* Employee surveys */
+export const SURVEY_KINDS = ["pulse", "enps", "custom"] as const;
+export const SURVEY_QUESTION_TYPES = ["rating", "enps", "choice", "text"] as const;
+
+export const surveys = sqliteTable(
+  "surveys",
+  {
+    id: id(),
+    orgId: orgId(),
+    title: text("title").notNull(),
+    description: text("description"),
+    kind: text("kind", { enum: SURVEY_KINDS }).notNull().default("pulse"),
+    anonymous: integer("anonymous", { mode: "boolean" }).notNull().default(true),
+    audience: text("audience", { enum: ["all", "departments"] }).notNull().default("all"),
+    /** JSON array of department ids when audience = departments. */
+    departmentIds: text("department_ids").notNull().default("[]"),
+    status: text("status", { enum: ["draft", "open", "closed"] }).notNull().default("draft"),
+    opensOn: text("opens_on"),
+    closesOn: text("closes_on"),
+    notifiedAt: integer("notified_at", { mode: "timestamp" }),
+    createdBy: integer("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [index("surveys_org").on(t.orgId, t.status)],
+);
+
+export const surveyQuestions = sqliteTable(
+  "survey_questions",
+  {
+    id: id(),
+    orgId: orgId(),
+    surveyId: integer("survey_id")
+      .notNull()
+      .references(() => surveys.id, { onDelete: "cascade" }),
+    position: integer("position").notNull().default(0),
+    type: text("type", { enum: SURVEY_QUESTION_TYPES }).notNull(),
+    text: text("text").notNull(),
+    /** JSON array of choices for type = choice. */
+    options: text("options").notNull().default("[]"),
+    required: integer("required", { mode: "boolean" }).notNull().default(true),
+  },
+  (t) => [index("survey_questions_survey").on(t.surveyId, t.position)],
+);
+
+/** One submitted response. employeeId is null on anonymous surveys; who took part lives in survey_participation. */
+export const surveyResponses = sqliteTable(
+  "survey_responses",
+  {
+    id: id(),
+    orgId: orgId(),
+    surveyId: integer("survey_id")
+      .notNull()
+      .references(() => surveys.id, { onDelete: "cascade" }),
+    employeeId: integer("employee_id").references(() => employees.id, { onDelete: "set null" }),
+    departmentId: integer("department_id"),
+    submittedOn: text("submitted_on").notNull(),
+  },
+  (t) => [index("survey_responses_survey").on(t.surveyId)],
+);
+
+export const surveyAnswers = sqliteTable(
+  "survey_answers",
+  {
+    id: id(),
+    orgId: orgId(),
+    responseId: integer("response_id")
+      .notNull()
+      .references(() => surveyResponses.id, { onDelete: "cascade" }),
+    questionId: integer("question_id")
+      .notNull()
+      .references(() => surveyQuestions.id, { onDelete: "cascade" }),
+    valueNum: integer("value_num"),
+    valueText: text("value_text"),
+  },
+  (t) => [index("survey_answers_response").on(t.responseId), index("survey_answers_question").on(t.questionId)],
+);
+
+/** Who has answered (response rate + one answer per person). Deliberately not linked to the answers. */
+export const surveyParticipation = sqliteTable(
+  "survey_participation",
+  {
+    id: id(),
+    orgId: orgId(),
+    surveyId: integer("survey_id")
+      .notNull()
+      .references(() => surveys.id, { onDelete: "cascade" }),
+    employeeId: integer("employee_id")
+      .notNull()
+      .references(() => employees.id, { onDelete: "cascade" }),
+  },
+  (t) => [uniqueIndex("survey_participation_unique").on(t.surveyId, t.employeeId)],
+);
+
+/* Goals / OKRs */
+export const OBJECTIVE_LEVELS = ["company", "department", "individual"] as const;
+export const KR_STATUSES = ["on_track", "at_risk", "off_track"] as const;
+
+export const objectives = sqliteTable(
+  "objectives",
+  {
+    id: id(),
+    orgId: orgId(),
+    title: text("title").notNull(),
+    description: text("description"),
+    level: text("level", { enum: OBJECTIVE_LEVELS }).notNull().default("individual"),
+    departmentId: integer("department_id").references(() => departments.id, { onDelete: "set null" }),
+    ownerEmployeeId: integer("owner_employee_id").references(() => employees.id, { onDelete: "set null" }),
+    /** Aligns this objective to a higher-level one (no FK; deleting a parent clears the link in code). */
+    parentId: integer("parent_id"),
+    cycle: text("cycle").notNull(), // e.g. "2026-H2", "2026-Q4"
+    dueDate: text("due_date"),
+    createdAt: createdAt(),
+  },
+  (t) => [index("objectives_org_cycle").on(t.orgId, t.cycle), index("objectives_owner").on(t.ownerEmployeeId)],
+);
+
+export const keyResults = sqliteTable(
+  "key_results",
+  {
+    id: id(),
+    orgId: orgId(),
+    objectiveId: integer("objective_id")
+      .notNull()
+      .references(() => objectives.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    unit: text("unit").notNull().default(""),
+    startValue: real("start_value").notNull().default(0),
+    targetValue: real("target_value").notNull().default(100),
+    currentValue: real("current_value").notNull().default(0),
+    ownerEmployeeId: integer("owner_employee_id").references(() => employees.id, { onDelete: "set null" }),
+    dueDate: text("due_date"),
+    status: text("status", { enum: KR_STATUSES }).notNull().default("on_track"),
+    createdAt: createdAt(),
+  },
+  (t) => [index("key_results_objective").on(t.objectiveId), index("key_results_owner").on(t.ownerEmployeeId)],
+);
+
+export const keyResultCheckins = sqliteTable(
+  "key_result_checkins",
+  {
+    id: id(),
+    orgId: orgId(),
+    keyResultId: integer("key_result_id")
+      .notNull()
+      .references(() => keyResults.id, { onDelete: "cascade" }),
+    value: real("value").notNull(),
+    status: text("status", { enum: KR_STATUSES }).notNull().default("on_track"),
+    note: text("note"),
+    authorUserId: integer("author_user_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [index("kr_checkins_kr").on(t.keyResultId, t.createdAt)],
 );
