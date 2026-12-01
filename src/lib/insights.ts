@@ -1,4 +1,5 @@
 import "server-only";
+import { invoiceBaseBalanceSql } from "@/lib/fx-sql";
 import { and, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
 import type { Role } from "@/db/schema";
@@ -55,7 +56,7 @@ export async function computeInsights(ws: InsightScope, limit = 20): Promise<Ins
 
   if (can("finance")) {
     const overdue = await db
-      .select({ id: schema.invoices.id, number: schema.invoices.number, customer: schema.invoices.customerName, due: schema.invoices.dueDate, bal: sql<number>`${schema.invoices.total} - ${schema.invoices.amountPaid}` })
+      .select({ id: schema.invoices.id, number: schema.invoices.number, customer: schema.invoices.customerName, due: schema.invoices.dueDate, bal: invoiceBaseBalanceSql })
       .from(schema.invoices)
       .where(and(eq(schema.invoices.orgId, orgId), inArray(schema.invoices.status, ["sent", "partial"]), lt(schema.invoices.dueDate, ymd(new Date(now.getTime() - 30 * 86_400_000)))))
       .limit(5);

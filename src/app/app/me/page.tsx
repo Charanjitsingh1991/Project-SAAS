@@ -262,7 +262,16 @@ export default async function MySpacePage({ searchParams }: { searchParams: Prom
 
         <MyLetters orgId={orgId} employeeId={emp.id} />
 
-        <Card title="My payslips">
+        <Card
+          title="My payslips"
+          actions={
+            ws.org.country === "IN" && planModules(ws).includes("payroll") ? (
+              <Link href={`/app/payroll/declarations/${emp.id}`} className="text-xs font-medium underline underline-offset-4">
+                Tax declaration
+              </Link>
+            ) : null
+          }
+        >
           {slips.length === 0 ? (
             <EmptyState title="No payslips yet">Payslips appear here once payroll for a month is approved.</EmptyState>
           ) : (

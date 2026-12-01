@@ -1,4 +1,6 @@
 import { sendDueDigests } from "@/lib/digest";
+import { todayYmd } from "@/lib/format";
+import { announceDueSurveys } from "@/lib/surveys-data";
 import { retryDueDeliveries } from "@/lib/integrations/deliver";
 import { pruneThrottle } from "@/lib/throttle";
 import { pruneUnverified } from "@/lib/verification";
@@ -22,5 +24,9 @@ export async function GET(req: Request) {
     console.error("sendDueDigests failed", e);
     return { sent: 0, failed: 0, skipped: 0 };
   });
-  return Response.json({ ok: true, attempted, prunedSignups, digests });
+  const surveys = await announceDueSurveys(todayYmd()).catch((e) => {
+    console.error("announceDueSurveys failed", e);
+    return 0;
+  });
+  return Response.json({ ok: true, attempted, prunedSignups, digests, surveys });
 }

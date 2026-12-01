@@ -1,5 +1,5 @@
 import "server-only";
-import { and, asc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte, ne } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { sendEmail } from "./email";
 import { formatDate } from "./format";
@@ -177,3 +177,25 @@ export async function notifySurveyOpened(orgId: number, orgName: string, survey:
 }
 
 export { ANON_THRESHOLD };
+
+/** Daily cron: announces open surveys whose opening date has arrived and that were not announced yet. */
+export async function announceDueSurveys(today: string) {
+  const due = await db
+    .select({ survey: schema.surveys, orgName: schema.organizations.name })
+    .from(schema.surveys)
+    .innerJoin(schema.organizations, eq(schema.surveys.orgId, schema.organizations.id))
+    .where(and(eq(schema.surveys.status, "open"), isNull(schema.surveys.notifiedAt), lte(schema.surveys.opensOn, today)));
+  let announced = 0;
+  for (const { survey, orgName } of due) {
+    // Claim first so an overlapping run can't email twice.
+    const claimed = await db
+      .update(schema.surveys)
+      .set({ notifiedAt: new Date() })
+      .where(and(eq(schema.surveys.id, survey.id), isNull(schema.surveys.notifiedAt)))
+      .returning({ id: schema.surveys.id });
+    if (!claimed.length) continue;
+    await notifySurveyOpened(survey.orgId, orgName, survey);
+    announced++;
+  }
+  return announced;
+}

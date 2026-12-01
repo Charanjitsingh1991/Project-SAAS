@@ -1,3 +1,4 @@
+import { invoiceBaseBalanceSql } from "@/lib/fx-sql";
 import type { Metadata } from "next";
 import { and, desc, eq, gt, inArray, lt, ne, sql } from "drizzle-orm";
 import Link from "next/link";
@@ -33,7 +34,7 @@ export default async function OverviewPage(props: PageProps<"/app">) {
       .from(schema.deals)
       .where(and(eq(schema.deals.orgId, orgId), inArray(schema.deals.stage, ["lead", "qualified", "proposal", "negotiation"]))),
     db
-      .select({ v: sql<number>`coalesce(sum(${schema.invoices.total} - ${schema.invoices.amountPaid}), 0)` })
+      .select({ v: sql<number>`coalesce(sum(${invoiceBaseBalanceSql}), 0)` })
       .from(schema.invoices)
       .where(and(eq(schema.invoices.orgId, orgId), inArray(schema.invoices.status, ["sent", "partial"]))),
     db

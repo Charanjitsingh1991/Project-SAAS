@@ -93,7 +93,8 @@ export async function publishSurvey(fd: FormData) {
   const closesOn = s.closesOn && s.closesOn >= opensOn ? s.closesOn : addDaysYmd(opensOn, 14);
   await db.update(schema.surveys).set({ status: "open", opensOn, closesOn }).where(and(eq(schema.surveys.id, s.id), eq(schema.surveys.orgId, ws.org.id)));
   await logActivity(ctxOf(ws), { module: "hrm", entityType: "survey", entityId: s.id, action: "published", summary: `Opened survey "${s.title}"` });
-  await announce(ws, s.id);
+  // Future-dated surveys are announced by the daily cron on their opening date.
+  if (opensOn <= today) await announce(ws, s.id);
   refresh();
 }
 
