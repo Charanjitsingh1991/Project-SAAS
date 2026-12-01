@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ChevronDown, Lock, Menu, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -38,23 +38,58 @@ export function NavLinks({ items, onNavigate }: { items: NavItem[]; onNavigate?:
 }
 
 export function MobileNav({ children }: { children: React.ReactNode }) {
-  const [open, setOpen] = useState(false);
+  // Remember the path the drawer opened on: navigating elsewhere closes it without an effect.
+  const path = usePathname();
+  const [openAt, setOpenAt] = useState<string | null>(null);
+  const open = openAt === path;
+  const close = () => setOpenAt(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpenAt(null);
+    document.addEventListener("keydown", onKey);
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prev;
+    };
+  }, [open]);
+
   return (
     <div className="lg:hidden">
       <button
-        onClick={() => setOpen((o) => !o)}
-        aria-label={open ? "Close menu" : "Open menu"}
-        className="grid size-10 place-items-center rounded-full bg-ink text-paper"
+        onClick={() => setOpenAt(path)}
+        aria-label="Open menu"
+        aria-expanded={open}
+        aria-controls="mobile-drawer"
+        className="grid size-11 place-items-center rounded-full bg-ink text-paper"
       >
-        {open ? <X className="size-4" /> : <Menu className="size-4" />}
+        <Menu className="size-5" />
       </button>
-      {open && (
-        <div className="fixed inset-x-3 top-[68px] z-40 max-h-[calc(100dvh-80px)] overflow-y-auto rounded-3xl border border-line bg-card p-3 shadow-xl" onClick={(e) => {
-          if ((e.target as HTMLElement).closest("a")) setOpen(false);
-        }}>
-          {children}
+      <div
+        className={cn("fixed inset-0 z-40 bg-ink/40 transition-opacity duration-200", open ? "opacity-100" : "pointer-events-none opacity-0")}
+        onClick={close}
+        aria-hidden
+      />
+      <aside
+        id="mobile-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Navigation"
+        className={cn(
+          "fixed inset-y-0 left-0 z-50 flex w-[min(86vw,22rem)] flex-col bg-paper shadow-2xl transition-[transform,visibility] duration-200 ease-out",
+          open ? "visible translate-x-0" : "invisible -translate-x-full",
+        )}
+      >
+        <div className="flex h-[calc(4rem+env(safe-area-inset-top))] shrink-0 items-end justify-between border-b border-line px-4 pb-2.5">
+          <span className="font-display text-lg font-bold tracking-tight">Menu</span>
+          <button onClick={close} aria-label="Close menu" className="grid size-11 place-items-center rounded-full hover:bg-paper-2">
+            <X className="size-5" />
+          </button>
         </div>
-      )}
+        <div className="flex-1 overflow-y-auto overscroll-contain p-4 pb-[max(1rem,env(safe-area-inset-bottom))]">{children}</div>
+      </aside>
     </div>
   );
 }

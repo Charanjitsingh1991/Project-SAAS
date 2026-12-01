@@ -8,6 +8,7 @@ import { canManage, roleCanUse, type ModuleKey } from "@/lib/roles";
 import { planDef } from "@/lib/plans";
 import { getWorkspace, hasFeature, planModules, type ActiveWorkspace } from "@/lib/tenancy";
 import { formatDate } from "@/lib/format";
+import { InstallButton } from "@/components/pwa/install-button";
 import { SearchTrigger } from "./command-palette";
 import { MobileNav, NavLinks, OrgSwitcher, type NavItem } from "./nav";
 
@@ -91,6 +92,7 @@ function NavBody({ ws }: { ws: ActiveWorkspace }) {
         </div>
       )}
       <TrialChip ws={ws} />
+      <InstallButton />
       <div className="flex items-center gap-3 border-t border-line pt-4">
         <span className="grid size-9 shrink-0 place-items-center rounded-full bg-ink font-mono text-xs text-paper">
           {ws.user.name
@@ -104,11 +106,11 @@ function NavBody({ ws }: { ws: ActiveWorkspace }) {
           <p className="truncate text-sm font-medium">{ws.user.name}</p>
           <p className="truncate text-xs text-ink-mute">{ws.user.email}</p>
         </div>
-        <Link href="/app/account" aria-label="Account" title="Account" className="grid size-8 place-items-center rounded-full hover:bg-paper-2">
+        <Link href="/app/account" aria-label="Account" title="Account" className="grid size-10 place-items-center rounded-full hover:bg-paper-2">
           <Settings2 className="size-4" />
         </Link>
         <form action={logout}>
-          <button aria-label="Log out" title="Log out" className="grid size-8 place-items-center rounded-full hover:bg-paper-2">
+          <button aria-label="Log out" title="Log out" className="grid size-10 place-items-center rounded-full hover:bg-paper-2">
             <LogOut className="size-4" />
           </button>
         </form>
@@ -121,7 +123,7 @@ export async function Sidebar() {
   const ws = await getWorkspace();
   if (!ws?.org || !ws.role || !ws.access) {
     return (
-      <header className="flex h-16 items-center px-5 lg:hidden">
+      <header className="flex h-[calc(4rem+env(safe-area-inset-top))] items-end px-5 pb-3 lg:hidden">
         <Logo />
       </header>
     );
@@ -129,7 +131,7 @@ export async function Sidebar() {
   const active = ws as ActiveWorkspace;
   return (
     <>
-      <header className="sticky top-0 z-30 flex h-16 items-center justify-between border-b border-line bg-paper/90 px-4 backdrop-blur lg:hidden print:hidden">
+      <header className="sticky top-0 z-30 flex h-[calc(4rem+env(safe-area-inset-top))] items-end justify-between border-b border-line bg-paper px-4 pb-2.5 lg:hidden print:hidden">
         <Logo />
         <MobileNav>
           <NavBody ws={active} />
