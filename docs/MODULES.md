@@ -117,7 +117,7 @@ Conventions: every table has `org_id` and every query filters by it. Every actio
 9. **Form 16 / Form 130 (India):** Payroll → Form 16 builds a printable Part A summary (quarter-wise TDS, employer TAN/PAN, employee PAN) and Part B (gross salary, section 10 exemptions, standard deduction, Chapter VI-A, taxable income, tax, rebate, surcharge, cess, TDS deducted) per employee and FY from paid runs, with a bulk view that prints one certificate per page. It is a reference copy: the official Part A comes only from TRACES. From FY 2026-27 the form is titled Form 130 (Income-tax Act 2025).
 
 ## 3. CRM
-**Data:** companies, contacts, deals, crm_activities.
+**Data:** companies, contacts, deals, crm_activities, quotes, quote_lines, quote_signature_requests, quote_signatures.
 
 - **Companies (accounts):** industry, website, phone, GSTIN, billing address / city / state / country, owner.
   - Company page shows contacts, deals, activities, invoices (from Finance) and tickets (from Helpdesk): a full 360° view.
@@ -137,6 +137,11 @@ Conventions: every table has `org_id` and every query filters by it. Every actio
   - +up to 30 by deal value percentile.
   - +20 activity in the last 14 days.
   - −20 if stuck in its stage for more than 21 days.
+- **Quotes with e-signature (`/q/[token]`):**
+  - **Send for signature** on a draft or sent quote mints a secret link (older links are revoked), emails it to the customer and moves the quote to *sent*; if email is unavailable the link is shown to copy.
+  - The customer sees the quote (lines, tax via the country pack, totals, terms) and either **accepts** (types their full name, draws a signature, ticks the e-sign consent) or **declines** with a reason. Expired quotes, revoked links and quotes revised back to draft cannot be signed.
+  - The decision is stored with signer name and email, the drawn signature (compact SVG path, size-limited), timestamp, IP, user agent and a SHA-256 of the quote content. Quote status becomes *accepted* / *declined*, the activity log records it and the deal / company / contact owner (else the workspace owner) is emailed.
+  - The quote page and its print view show the signature block with the audit trail (sent, opened, signed, IP, device, document hash). Links can be revoked at any time.
 
 ## 4. Finance & Accounting
 **Data:** accounts (chart), journal_entries, journal_lines, invoices, invoice_lines, payments, expenses, vendors, fx_rates, fx_revaluations, einvoice_settings, consolidation_groups, consolidation_eliminations.
@@ -262,7 +267,7 @@ Conventions: every table has `org_id` and every query filters by it. Every actio
 - **Bill time:** unbilled billable hours → draft invoice (grouped by task) via automation; entries are marked invoiced.
 
 ## 7. Helpdesk
-**Data:** tickets, ticket_messages, sla_policies, canned_responses, kb_articles.
+**Data:** tickets, ticket_messages, sla_policies, canned_responses, kb_articles, helpdesk_channels, whatsapp_connections.
 
 - **Tickets:**
   - TCK-1001 numbering; subject, requester name / email (auto-linked to a CRM contact / company by email).
@@ -280,6 +285,10 @@ Conventions: every table has `org_id` and every query filters by it. Every actio
   - Each ticket gets a private link (`/support/[slug]/ticket/[token]`) where the requester sees the thread, replies, and rates **CSAT** 1–5 after resolution.
 - **Knowledge base:** articles with category, body, published flag and view count.
 - **Metrics:** open by priority, avg first response time, avg resolution time, SLA compliance, CSAT average.
+- **Omnichannel inbox** (all channels create ordinary tickets with a channel icon; filter by channel on the Tickets tab):
+  - **Email:** each workspace has `<slug>@INBOUND_EMAIL_DOMAIN`. Resend Receiving posts `email.received` to `/api/inbound/email` (svix-signed with `RESEND_INBOUND_WEBHOOK_SECRET`); the body is fetched from the Resend API. New mail opens a ticket (CRM contact matched or created by email). Replies join the ticket by the `[#TCK-1001]` subject token or by In-Reply-To/References, only when the sender is the ticket's requester and passes DMARC. Auto-replies are ignored. Agent public replies on email tickets are emailed with the token in the subject and Reply-To set to the inbound address. Customers can also forward their own support@ mailbox to the inbound address.
+  - **WhatsApp (Meta Cloud API):** per-workspace phone number ID, access token, app secret (encrypted) and a generated verify token on Integrations → WhatsApp. `/api/inbound/whatsapp` answers the verify handshake and accepts `X-Hub-Signature-256`-signed events, routed by `phone_number_id`. Text, button and media messages create or thread tickets by phone (contact matched or created by phone). Agent replies go through the Graph API only within 24 hours of the customer's last message; otherwise the composer shows a clear error. Delivery receipts update message status.
+  - **Live chat:** Helpdesk → Settings shows the snippet `<script src="…/chat.js" data-workspace="slug" async>`. The script shows a bubble (only when chat is turned on) that opens `/chat/[slug]`; visitors give name and email, messages create a `chat` ticket and the widget polls `/api/chat/[slug]/messages` every few seconds. Public inputs are validated, size-limited and rate-limited per IP and workspace.
 
 ## 8. Analytics
 Live cross-module dashboard with a date range (this month / last 3 months / fiscal year):
@@ -294,6 +303,7 @@ Live cross-module dashboard with a date range (this month / last 3 months / fisc
   - Expenses this month > 25% above the 3-month average.
   - Products with < 14 days of cover; SLA breaches today.
   - Projects over 90% budget burn; employees with probation ending in 14 days.
+- **Scheduled reports** (`/app/analytics/reports`): each user can subscribe to an email digest (daily, weekly on a chosen weekday, or monthly on day 1–28) of KPIs and top insights for the modules their role and plan allow, with a **Send me a test now** button. The existing daily cron (`/api/cron/webhooks`) sends whatever is due (a missed day is caught up, nothing fires the day a subscription is created), skipping locked workspaces and members who left.
 
 ## Cross-cutting
 - **⌘K command palette:** searches employees, companies, contacts, deals, invoices, products, projects, tasks and tickets (respecting role access), plus quick actions.

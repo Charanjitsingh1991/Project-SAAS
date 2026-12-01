@@ -3,16 +3,20 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { and, eq } from "drizzle-orm";
 import { ActionButton } from "@/components/app/forms";
-import { PageHeader } from "@/components/app/ui";
+import { CopyLink } from "@/components/app/copy-link";
+import { Card, PageHeader } from "@/components/app/ui";
 import { db, schema } from "@/db";
-import { formatDate, formatMoney, todayYmd } from "@/lib/format";
-import { amountInWords } from "@/lib/money";
-import { canConvertQuote, canMoveQuote, quoteDisplayStatus, quoteTaxLines, type QuoteStatus } from "@/lib/quotes";
-import { canUseModule, packFor, planModules, requireWorkspace } from "@/lib/tenancy";
+import { formatDate, todayYmd } from "@/lib/format";
+import { describeUserAgent } from "@/lib/quote-signing";
+import { quoteSigningState, signingUrl } from "@/lib/quote-sign";
+import { canConvertQuote, canMoveQuote, quoteDisplayStatus, type QuoteStatus } from "@/lib/quotes";
+import { canUseModule, planModules, requireWorkspace } from "@/lib/tenancy";
+import { appOrigin } from "@/lib/url";
 import { PrintButton } from "../../../inventory/_components/print-button";
+import { QuoteDocument } from "../../_components/quote-document";
 import { QuoteStatusBadge } from "../../_components/quote-status";
 import { CRM_TABS } from "../../tabs";
-import { convertQuote, deleteQuote, setQuoteStatus } from "../actions";
+import { convertQuote, deleteQuote, revokeQuoteSignature, sendQuoteForSignature, setQuoteStatus } from "../actions";
 
 export const metadata: Metadata = { title: "Quote" };
 
@@ -20,7 +24,7 @@ const btn = "h-10 px-4";
 const primary = "h-10 bg-ink px-5 text-paper hover:bg-ink/85";
 const LABEL: Partial<Record<QuoteStatus, string>> = { sent: "Mark sent", accepted: "Mark accepted", declined: "Mark declined", draft: "Revise (back to draft)" };
 
-export default async function QuotePage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ error?: string; invoiced?: string }> }) {
+export default async function QuotePage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ error?: string; invoiced?: string; notice?: string }> }) {
   const ws = await requireWorkspace({ module: "crm" });
   const id = Number((await params).id);
   if (!Number.isInteger(id)) notFound();
@@ -36,13 +40,15 @@ export default async function QuotePage({ params, searchParams }: { params: Prom
     q.invoiceId ? db.select({ id: schema.invoices.id, number: schema.invoices.number }).from(schema.invoices).where(and(eq(schema.invoices.id, q.invoiceId), eq(schema.invoices.orgId, orgId))).limit(1).then((r) => r[0]) : undefined,
   ]);
 
-  const pack = packFor(ws);
   const cur = ws.org.currency;
   const display = quoteDisplayStatus(q, todayYmd());
   const financeOn = planModules(ws).includes("finance");
   const moves = (["sent", "accepted", "declined", "draft"] as const).filter((s) => canMoveQuote(display, s));
-  const taxLines = quoteTaxLines(pack, lines, q.placeOfSupply, ws.org.state);
-  const hasDiscount = lines.some((l) => l.discountPercent > 0);
+  const signing = await quoteSigningState(orgId, q);
+  const activeLink = signing.req && !signing.req.revokedAt && q.status === "sent" ? signing.req : null;
+  const canSend = (q.status === "draft" || q.status === "sent") && display !== "expired";
+  const sign = signing.signature;
+  const origin = await appOrigin();
 
   return (
     <>
@@ -120,124 +126,64 @@ export default async function QuotePage({ params, searchParams }: { params: Prom
             .
           </p>
         )}
+        {sp.notice === "sent" && <p className="mb-5 rounded-xl bg-mint/60 px-4 py-2.5 text-sm">Signing link emailed to {signing.req?.signerEmail}.</p>}
+        {sp.notice === "nomail" && (
+          <p className="mb-5 rounded-xl bg-butter/60 px-4 py-2.5 text-sm">The email could not be sent (email may not be configured). Copy the signing link below and share it yourself.</p>
+        )}
+        {sp.notice === "revoked" && <p className="mb-5 rounded-xl bg-butter/60 px-4 py-2.5 text-sm">Signing link revoked. The customer can no longer open it.</p>}
+
+        <Card title="Customer e-signature" className="mb-6">
+          {sign ? (
+            <p className="mb-3 text-sm">
+              <strong>{sign.decision === "accepted" ? "Accepted and signed" : "Declined"}</strong> by {sign.signerName} ({sign.signerEmail}) on {formatDate(sign.createdAt)}
+              {sign.ip ? ` · IP ${sign.ip}` : ""} · {describeUserAgent(sign.userAgent)}. The signature block and audit trail appear below and on the printed quote.
+            </p>
+          ) : activeLink ? (
+            <div className="mb-4 space-y-2">
+              <p className="text-sm">
+                Awaiting signature from <strong>{activeLink.signerEmail}</strong>
+                {activeLink.viewedAt ? ` · opened ${formatDate(activeLink.viewedAt)}` : " · not opened yet"}
+                {activeLink.emailSent ? "" : " · email not delivered"}.
+              </p>
+              <CopyLink url={signingUrl(origin, activeLink.token)} />
+              <p className="text-xs text-ink-mute">Anyone with this link can sign for the customer, and it stops working after {formatDate(q.validUntil)}.</p>
+            </div>
+          ) : (
+            <p className="mb-3 text-sm text-ink-soft">
+              {signing.req?.revokedAt ? "The previous link was revoked. " : ""}Email the customer a private link to review this quote and accept it with a drawn signature, or decline with a reason.
+            </p>
+          )}
+          {canSend && (
+            <form action={sendQuoteForSignature} className="flex flex-wrap items-end gap-3">
+              <input type="hidden" name="id" value={id} />
+              <label className="block min-w-60 flex-1">
+                <span className="mb-1 block text-xs font-medium text-ink-soft">Send to</span>
+                <input name="email" type="email" required defaultValue={q.customerEmail ?? ""} placeholder="customer@example.com" className="h-10 w-full rounded-xl border border-line bg-paper/60 px-3 text-sm outline-none focus:border-ink" />
+              </label>
+              <label className="block min-w-60 flex-[2]">
+                <span className="mb-1 block text-xs font-medium text-ink-soft">Message (optional)</span>
+                <input name="message" maxLength={500} className="h-10 w-full rounded-xl border border-line bg-paper/60 px-3 text-sm outline-none focus:border-ink" />
+              </label>
+              <button className="inline-flex h-10 items-center rounded-full bg-ink px-5 text-sm font-medium text-paper hover:bg-ink/85">{activeLink ? "Resend with a new link" : "Send for signature"}</button>
+            </form>
+          )}
+          {activeLink && (
+            <div className="mt-3">
+              <ActionButton action={revokeQuoteSignature} fields={{ id }} confirm="Revoke the signing link? The customer will no longer be able to open it." className="text-signal">
+                Revoke link
+              </ActionButton>
+            </div>
+          )}
+        </Card>
       </div>
 
-      <article className="rounded-[20px] border border-line bg-card p-6 md:p-10 print:border-0 print:p-0">
-        <header className="flex flex-wrap items-start justify-between gap-6">
-          <div>
-            <p className="font-mono text-[11px] tracking-widest text-ink-mute uppercase">Quotation</p>
-            <h2 className="font-display text-3xl font-bold">{q.number}</h2>
-          </div>
-          <dl className="text-sm">
-            <div className="flex justify-between gap-4">
-              <dt className="text-ink-soft">Date</dt>
-              <dd>{formatDate(q.issueDate)}</dd>
-            </div>
-            <div className="flex justify-between gap-4">
-              <dt className="text-ink-soft">Valid until</dt>
-              <dd>{formatDate(q.validUntil)}</dd>
-            </div>
-            {q.placeOfSupply && (
-              <div className="flex justify-between gap-4">
-                <dt className="text-ink-soft">Place of supply</dt>
-                <dd>{q.placeOfSupply}</dd>
-              </div>
-            )}
-          </dl>
-        </header>
-
-        <div className="mt-8 grid gap-6 sm:grid-cols-2">
-          <div>
-            <p className="font-mono text-[11px] tracking-widest text-ink-mute uppercase">From</p>
-            <p className="font-medium">{ws.org.name}</p>
-            {ws.org.gstin && (
-              <p className="font-mono text-xs">
-                {pack.tax.idLabel} {ws.org.gstin}
-              </p>
-            )}
-            {ws.org.address && <p className="whitespace-pre-line text-sm text-ink-soft">{ws.org.address}</p>}
-          </div>
-          <div>
-            <p className="font-mono text-[11px] tracking-widest text-ink-mute uppercase">Quote for</p>
-            <p className="font-medium">{q.customerName}</p>
-            {company?.gstin && (
-              <p className="font-mono text-xs">
-                {pack.tax.idLabel} {company.gstin}
-              </p>
-            )}
-            {company?.billingAddress && <p className="whitespace-pre-line text-sm text-ink-soft">{company.billingAddress}</p>}
-            {q.customerEmail && <p className="text-sm text-ink-soft">{q.customerEmail}</p>}
-          </div>
-        </div>
-
-        <div className="mt-8 overflow-x-auto">
-          <table className="w-full min-w-[640px] text-sm">
-            <thead>
-              <tr className="border-b border-ink text-left font-mono text-[11px] tracking-widest text-ink-mute uppercase">
-                <th className="py-2 pr-3 font-normal">#</th>
-                <th className="py-2 pr-3 font-normal">Item</th>
-                <th className="py-2 pr-3 text-right font-normal">Qty</th>
-                <th className="py-2 pr-3 text-right font-normal">Unit price</th>
-                {hasDiscount && <th className="py-2 pr-3 text-right font-normal">Disc.</th>}
-                <th className="py-2 pr-3 text-right font-normal">{pack.tax.name}</th>
-                <th className="py-2 text-right font-normal">Amount</th>
-              </tr>
-            </thead>
-            <tbody>
-              {lines.map((l, i) => (
-                <tr key={l.id} className="border-b border-line">
-                  <td className="py-2.5 pr-3 text-ink-mute">{i + 1}</td>
-                  <td className="py-2.5 pr-3">{l.description}</td>
-                  <td className="py-2.5 pr-3 text-right tabular-nums">{l.quantity}</td>
-                  <td className="py-2.5 pr-3 text-right tabular-nums">{formatMoney(l.unitPrice, cur)}</td>
-                  {hasDiscount && <td className="py-2.5 pr-3 text-right tabular-nums">{l.discountPercent ? `${l.discountPercent}%` : "—"}</td>}
-                  <td className="py-2.5 pr-3 text-right tabular-nums">
-                    {pack.tax.rates.find((r) => r.code === l.taxCode)?.label ?? `${l.taxRate}%`}
-                    {l.taxAmount > 0 && <span className="text-ink-mute"> ({formatMoney(l.taxAmount, cur)})</span>}
-                  </td>
-                  <td className="py-2.5 text-right tabular-nums">{formatMoney(l.amount, cur)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
-        <div className="mt-6 flex flex-wrap items-start justify-between gap-6">
-          <p className="max-w-sm text-sm text-ink-soft">
-            <span className="font-medium text-ink">Amount in words:</span> {amountInWords(q.total, cur)}
-          </p>
-          <dl className="min-w-60 space-y-1 text-sm">
-            <div className="flex justify-between gap-6">
-              <dt className="text-ink-soft">Subtotal</dt>
-              <dd className="tabular-nums">{formatMoney(q.subtotal, cur)}</dd>
-            </div>
-            {taxLines.length ? (
-              taxLines.map((t, i) => (
-                <div key={i} className="flex justify-between gap-6">
-                  <dt className="text-ink-soft">{t.label}</dt>
-                  <dd className="tabular-nums">{formatMoney(t.amount, cur)}</dd>
-                </div>
-              ))
-            ) : (
-              <div className="flex justify-between gap-6">
-                <dt className="text-ink-soft">{pack.tax.name}</dt>
-                <dd className="tabular-nums">{formatMoney(q.taxTotal, cur)}</dd>
-              </div>
-            )}
-            <div className="flex justify-between gap-6 border-t border-ink pt-1 text-base font-semibold">
-              <dt>Total</dt>
-              <dd className="tabular-nums">{formatMoney(q.total, cur)}</dd>
-            </div>
-          </dl>
-        </div>
-
-        {q.terms && (
-          <p className="mt-8 border-t border-line pt-4 text-sm whitespace-pre-line text-ink-soft">
-            <span className="font-medium text-ink">Terms:</span> {q.terms}
-          </p>
-        )}
-        <p className="mt-6 text-xs text-ink-mute">This quotation is not a {pack.tax.invoiceTitle.toLowerCase()}. Prices are valid until {formatDate(q.validUntil)}.</p>
-      </article>
+      <QuoteDocument
+        org={{ name: ws.org.name, gstin: ws.org.gstin, address: ws.org.address, state: ws.org.state, currency: cur, country: ws.org.country }}
+        quote={q}
+        lines={lines}
+        company={company}
+        signed={signing.signature ? { signature: signing.signature, request: signing.signedRequest } : undefined}
+      />
     </>
   );
 }

@@ -228,6 +228,11 @@ export default async function AnalyticsPage(props: PageProps<"/app/analytics">) 
         title="Analytics"
         description={`Live numbers from every module · ${RANGES[range]} (${from} → ${to})`}
         tabs={(Object.keys(RANGES) as Range[]).map((r) => ({ href: `/app/analytics?range=${r}`, label: RANGES[r], active: r === range }))}
+        actions={
+          <Link href="/app/analytics/reports" className="inline-flex h-10 items-center rounded-full border border-ink/20 px-4 text-sm hover:border-ink">
+            Scheduled reports
+          </Link>
+        }
       />
 
       <Card

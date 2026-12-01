@@ -11,6 +11,7 @@ import type { FormState } from "@/lib/definitions";
 import { formObject } from "@/lib/format";
 import { addSystemMessage, getHelpdeskAgents, isMember, setTicketStatus, slaDuesFor, uniqueKbSlug } from "@/lib/helpdesk-data";
 import { createTicket } from "@/lib/helpdesk-data";
+import { deliverEmailReply, deliverWhatsAppReply } from "@/lib/helpdesk-inbound";
 import { requireWorkspace } from "@/lib/tenancy";
 
 const fail = (e: z.ZodError): FormState => ({ errors: z.flattenError(e).fieldErrors, message: "Please fix the highlighted fields." });
@@ -59,15 +60,38 @@ export async function replyAction(_: FormState, fd: FormData): Promise<FormState
 
   const now = new Date();
   const internal = p.data.mode === "internal";
-  await db.insert(schema.ticketMessages).values({ orgId, ticketId: t.id, authorType: "agent", authorId: ws.user.id, body: p.data.body, internal, createdAt: now });
+
+  // WhatsApp is sent first so a rejected message (e.g. 24-hour window closed) is never saved as if delivered.
+  let wa: { externalId: string | null; status: string | null } | null = null;
+  if (!internal && t.channel === "whatsapp") {
+    const d = await deliverWhatsAppReply(t, p.data.body);
+    if (!d.ok) return { message: d.message };
+    wa = d;
+  }
+  const [msg] = await db
+    .insert(schema.ticketMessages)
+    .values({ orgId, ticketId: t.id, authorType: "agent", authorId: ws.user.id, body: p.data.body, internal, externalId: wa?.externalId ?? null, deliveryStatus: wa?.status ?? null, createdAt: now })
+    .returning({ id: schema.ticketMessages.id });
   await db
     .update(schema.tickets)
     .set({ updatedAt: now, ...(!internal && !t.firstRespondedAt ? { firstRespondedAt: now } : {}) })
     .where(and(eq(schema.tickets.id, t.id), eq(schema.tickets.orgId, orgId)));
-  await logActivity(ctxOf(ws), { module: "helpdesk", entityType: "ticket", entityId: t.id, action: internal ? "note" : "reply", summary: `${internal ? "Internal note on" : "Replied to"} ${t.number}` });
+
+  let emailError: string | null = null;
+  if (!internal && t.channel === "email") {
+    const sent = await deliverEmailReply(ws.org, t, p.data.body, ws.user.name);
+    emailError = sent.sent ? null : (sent.error ?? "Email not delivered.");
+    await db
+      .update(schema.ticketMessages)
+      .set({ deliveryStatus: sent.sent ? "sent" : "failed", deliveryError: emailError })
+      .where(and(eq(schema.ticketMessages.id, msg.id), eq(schema.ticketMessages.orgId, orgId)));
+  }
+
+  await logActivity(ctxOf(ws), { module: "helpdesk", entityType: "ticket", entityId: t.id, action: internal ? "note" : "reply", summary: `${internal ? "Internal note on" : "Replied to"} ${t.number}${t.channel !== "portal" && !internal ? ` by ${t.channel}` : ""}` });
   if (p.data.setStatus) await setTicketStatus(orgId, { ...t, firstRespondedAt: t.firstRespondedAt }, p.data.setStatus, { userId: ws.user.id, name: ws.user.name });
   refresh();
-  return { ok: true, message: internal ? "Note added." : "Reply sent." };
+  if (emailError) return { ok: true, message: `Reply saved, but the email could not be delivered: ${emailError} The customer can still read it on their request page.` };
+  return { ok: true, message: internal ? "Note added." : t.channel === "email" ? "Reply emailed to the customer." : t.channel === "whatsapp" ? "Reply sent on WhatsApp." : "Reply sent." };
 }
 
 const UpdateSchema = z.object({
@@ -212,6 +236,23 @@ export async function saveAssignmentAction(_: FormState, fd: FormData): Promise<
   await logActivity(ctxOf(ws), { module: "helpdesk", entityType: "assignment", action: "updated", summary: `Round-robin assignment ${enabled ? `on (${agents.length} agents)` : "off"}` });
   refresh();
   return { ok: true, message: "Assignment settings saved." };
+}
+
+const ChannelsSchema = z.object({ chatGreeting: z.string().trim().max(200, "Keep the greeting under 200 characters.").optional() });
+
+export async function saveChannelsAction(_: FormState, fd: FormData): Promise<FormState> {
+  const ws = await requireWorkspace({ module: "helpdesk", manage: true });
+  const p = ChannelsSchema.safeParse(formObject(fd));
+  if (!p.success) return fail(p.error);
+  const orgId = ws.org.id;
+  const values = { emailEnabled: fd.get("emailEnabled") === "on", chatEnabled: fd.get("chatEnabled") === "on", chatGreeting: p.data.chatGreeting ?? null };
+  await db
+    .insert(schema.helpdeskChannels)
+    .values({ orgId, ...values })
+    .onConflictDoUpdate({ target: schema.helpdeskChannels.orgId, set: { ...values, updatedAt: new Date() } });
+  await logActivity(ctxOf(ws), { module: "helpdesk", entityType: "channels", action: "updated", summary: `Inbound email ${values.emailEnabled ? "on" : "off"}, live chat ${values.chatEnabled ? "on" : "off"}` });
+  refresh();
+  return { ok: true, message: "Channel settings saved." };
 }
 
 const CannedSchema = z.object({ id: optId, title: z.string().min(2, "Add a title.").max(80), body: z.string().min(2, "Add the response text.").max(5000) });

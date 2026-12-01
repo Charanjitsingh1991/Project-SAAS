@@ -1,8 +1,10 @@
 import "server-only";
 import { and, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
+import type { Role } from "@/db/schema";
 import { formatMoneyCompact } from "./money";
-import { canUseModule, type ActiveWorkspace } from "./tenancy";
+import { orgEntitlements } from "./entitlements";
+import { roleCanUse, type ModuleKey } from "./roles";
 
 export type Insight = {
   severity: "high" | "medium" | "low";
@@ -14,14 +16,18 @@ export type Insight = {
 
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
 
+/** Who the insights are for: the workspace and the viewer's role (modules they cannot open are skipped). */
+export type InsightScope = { org: typeof schema.organizations.$inferSelect; role: Role };
+
 /** Rule-based signals computed from live data. Each links to the record or list to act on. */
-export async function computeInsights(ws: ActiveWorkspace, limit = 20): Promise<Insight[]> {
+export async function computeInsights(ws: InsightScope, limit = 20): Promise<Insight[]> {
   const orgId = ws.org.id;
   const cur = ws.org.currency;
   const now = new Date();
   const today = ymd(now);
   const out: Insight[] = [];
-  const can = (m: Parameters<typeof canUseModule>[1]) => canUseModule(ws, m);
+  const modules = orgEntitlements(ws.org).modules;
+  const can = (m: ModuleKey) => roleCanUse(ws.role, m) && modules.includes(m);
 
   if (can("crm")) {
     const stuck = await db

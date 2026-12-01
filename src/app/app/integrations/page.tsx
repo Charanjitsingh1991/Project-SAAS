@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { and, eq, isNull } from "drizzle-orm";
-import { CalendarDays, Code2, CreditCard, KeyRound, MessageSquare, Plug, Sparkles, Webhook } from "lucide-react";
+import { CalendarDays, Code2, CreditCard, KeyRound, MailCheck, MessageCircle, MessageSquare, Plug, Sparkles, Webhook } from "lucide-react";
 import { Badge, Card, PageHeader } from "@/components/app/ui";
 import { db, schema } from "@/db";
 import { canManage } from "@/lib/roles";
@@ -26,11 +26,13 @@ export default async function IntegrationsPage() {
   const manage = canManage(ws.role);
   const api = hasFeature(ws, "developerApi");
 
-  const [endpoints, keys, feed, razorpay] = await Promise.all([
+  const [endpoints, keys, feed, razorpay, whatsapp, reports] = await Promise.all([
     db.select({ kind: schema.webhookEndpoints.kind, active: schema.webhookEndpoints.active }).from(schema.webhookEndpoints).where(eq(schema.webhookEndpoints.orgId, orgId)),
     db.$count(schema.apiKeys, and(eq(schema.apiKeys.orgId, orgId), isNull(schema.apiKeys.revokedAt))),
     db.$count(schema.calendarFeeds, and(eq(schema.calendarFeeds.orgId, orgId), eq(schema.calendarFeeds.userId, ws.user.id))),
     db.select({ active: schema.orgIntegrations.active }).from(schema.orgIntegrations).where(and(eq(schema.orgIntegrations.orgId, orgId), eq(schema.orgIntegrations.provider, "razorpay"))).limit(1),
+    db.select({ active: schema.whatsappConnections.active }).from(schema.whatsappConnections).where(eq(schema.whatsappConnections.orgId, orgId)).limit(1),
+    db.select({ active: schema.reportSubscriptions.active }).from(schema.reportSubscriptions).where(and(eq(schema.reportSubscriptions.orgId, orgId), eq(schema.reportSubscriptions.userId, ws.user.id))).limit(1),
   ]);
   const hooks = endpoints.filter((e) => e.kind === "webhook" && e.active).length;
   const chats = endpoints.filter((e) => e.kind !== "webhook" && e.active).length;
@@ -83,6 +85,21 @@ export default async function IntegrationsPage() {
       icon: <CreditCard className="size-5" />,
       status: razorpay[0]?.active ? "Connected" : undefined,
       locked: !canUseModule(ws, "finance") ? "Needs the Finance module." : adminOnly,
+    },
+    {
+      href: "/app/integrations/whatsapp",
+      title: "WhatsApp Business",
+      body: "Turn WhatsApp messages into helpdesk tickets and reply from the ticket within WhatsApp's 24-hour window. Email and live chat channels are in Helpdesk settings.",
+      icon: <MessageCircle className="size-5" />,
+      status: whatsapp[0]?.active ? "Connected" : undefined,
+      locked: !canUseModule(ws, "helpdesk") ? "Needs the Helpdesk module." : adminOnly,
+    },
+    {
+      href: "/app/analytics/reports",
+      title: "Scheduled email reports",
+      body: "Get a daily, weekly or monthly digest of the KPIs and insights for the modules you can access.",
+      icon: <MailCheck className="size-5" />,
+      status: reports[0]?.active ? "Subscribed" : undefined,
     },
   ];
 
