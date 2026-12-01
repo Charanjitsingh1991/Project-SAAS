@@ -14,7 +14,7 @@ import { adjustSlip, approveRun, deleteRun, markPaid, recalcRun } from "../actio
 
 export const metadata: Metadata = { title: "Payroll run" };
 
-const SHORT: Record<string, string> = { pf: "PF", esi: "ESI", pt: "PT", tds: "TDS", pension: "GPSSA", loan: "Loan", other: "Other" };
+const SHORT: Record<string, string> = { pf: "PF", esi: "ESI", pt: "PT", tds: "TDS", pension: "Pension", loan: "Loan", other: "Other" };
 
 /** [head, employee deduction codes, employer line codes] */
 const STATUTORY: Record<"IN" | "AE", [string, string[], string[]][]> = {
@@ -25,7 +25,7 @@ const STATUTORY: Record<"IN" | "AE", [string, string[], string[]][]> = {
     ["Income tax (TDS, s.192)", ["tds"], []],
   ],
   AE: [
-    ["GPSSA pension (UAE nationals)", ["pension"], ["pension_employer"]],
+    ["Pension (GPSSA / ADPF / GCC schemes)", ["pension"], ["pension_employer"]],
     ["End-of-service gratuity provision", [], ["gratuity"]],
   ],
 };
@@ -148,7 +148,7 @@ export default async function RunPage(props: PageProps<"/app/payroll/[runId]">) 
         <Stat label="Gross" value={money(run.totalGross)} hint={`${run.employeeCount} employees`} tone="mint" />
         <Stat label="Deductions" value={money(run.totalDeductions)} tone="peach" />
         <Stat label="Net pay" value={money(run.totalNet)} tone="sky" />
-        <Stat label="Employer cost" value={money(run.totalEmployerCost)} hint={uae ? "Gross + employer GPSSA + gratuity accrual" : "Gross + employer PF & ESI"} tone="butter" />
+        <Stat label="Employer cost" value={money(run.totalEmployerCost)} hint={uae ? "Gross + employer pension + gratuity accrual" : "Gross + employer PF & ESI"} tone="butter" />
       </div>
 
       {tab === "payslips" && (
@@ -318,9 +318,9 @@ export default async function RunPage(props: PageProps<"/app/payroll/[runId]">) 
               <li><b className="text-ink">Earnings:</b> basic, housing, transport and other allowances from the employee&apos;s salary components (default 60/25/10/5% of the package), pro-rated by paid days ÷ {run.daysInMonth} days.</li>
               <li><b className="text-ink">LOP:</b> absent days + unpaid leave + ½ per half-day or half-pay leave day.</li>
               <li><b className="text-ink">Income tax:</b> none — the UAE has no personal income tax.</li>
-              <li><b className="text-ink">GPSSA (UAE nationals only):</b> 11% employee; employer 12.5% (15% at AED 20,000+) of the full contract salary, bounded AED 3,000–70,000. Abu Dhabi (ADPF) and GCC-national schemes aren&apos;t modelled.</li>
+              <li><b className="text-ink">Pension (UAE and GCC nationals):</b> GPSSA 11% employee, employer 12.5% (15% at AED 20,000+), bounded AED 3,000–70,000; ADPF (Abu Dhabi) 11% + 15% (5% + 15% for members before 31 Oct 2023); GCC nationals follow their home scheme. Set the scheme per employee in Employee settings; see Pension report for the monthly file.</li>
               <li><b className="text-ink">Gratuity accrual (expats):</b> basic ÷ 30 × 21 days per year (30 days after 5 years) ÷ 12, posted to the gratuity provision.</li>
-              <li><b className="text-ink">Net</b> = gross + approved claims − GPSSA − loan recovery − other deductions. Paid through WPS using the SIF file.</li>
+              <li><b className="text-ink">Net</b> = gross + approved claims − pension − loan recovery − other deductions. Paid through WPS using the SIF file.</li>
             </>
           ) : (
             <>
@@ -329,7 +329,7 @@ export default async function RunPage(props: PageProps<"/app/payroll/[runId]">) 
               <li><b className="text-ink">PF:</b> 12% of Basic capped at a ₹15,000 wage (max ₹1,800), employee and employer, if enrolled.</li>
               <li><b className="text-ink">ESI:</b> if gross ≤ ₹21,000: 0.75% employee, 3.25% employer of gross.</li>
               <li><b className="text-ink">Professional tax:</b> ₹200 when gross exceeds ₹15,000.</li>
-              <li><b className="text-ink">TDS (new regime FY2025-26):</b> (gross × 12 − ₹75,000) taxed at 0/5/10/15/20/25/30% slabs from ₹4L; nil if taxable ≤ ₹12L (s.87A); +4% cess; ÷ 12.</li>
+              <li><b className="text-ink">TDS (s.192):</b> projected annual tax for the financial year under the employee&apos;s chosen regime (new by default, or old with their declarations — see Declarations), less TDS already deducted, spread over the remaining months. Includes the standard deduction, 87A rebate with marginal relief, surcharge and 4% cess.</li>
               <li><b className="text-ink">Net</b> = gross + approved claims − PF − ESI − PT − TDS − loan recovery − other deductions. <b className="text-ink">Employer cost</b> = gross + employer PF + employer ESI.</li>
             </>
           )}

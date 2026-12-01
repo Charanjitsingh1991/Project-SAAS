@@ -8,6 +8,7 @@ import { formatMoney, formatPeriod, todayYmd } from "@/lib/format";
 import { fiscalYearFor } from "@/lib/countries";
 import { packFor, requireWorkspace } from "@/lib/tenancy";
 import { createRun } from "./actions";
+import { payrollTabs } from "./tabs";
 
 export const metadata: Metadata = { title: "Payroll" };
 
@@ -39,13 +40,8 @@ export default async function PayrollPage() {
     <>
       <PageHeader
         title="Payroll"
-        description={pack.code === "AE" ? "Monthly runs with proration, LOP, GPSSA, gratuity accrual and WPS salary files — draft, approve, then pay." : "Monthly runs with proration, LOP, PF, ESI, professional tax and TDS — draft, approve, then pay."}
-        tabs={[
-          { href: "/app/payroll", label: "Runs", active: true },
-          { href: "/app/payroll/loans", label: "Loans & advances" },
-          { href: "/app/payroll/settlements", label: "Final settlements" },
-          ...(pack.code === "IN" ? [{ href: "/app/payroll/tax-statements", label: "Tax statements" }] : []),
-        ]}
+        description={pack.code === "AE" ? "Monthly runs with proration, LOP, GPSSA / ADPF / GCC pensions, gratuity accrual and WPS salary files — draft, approve, then pay." : "Monthly runs with proration, LOP, PF, ESI, professional tax and TDS — draft, approve, then pay."}
+        tabs={payrollTabs(pack.code, "runs")}
       />
 
       <div className="mb-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">

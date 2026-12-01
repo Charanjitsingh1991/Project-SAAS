@@ -6,6 +6,7 @@ import { Card, EmptyState, PageHeader, Stat, StatusBadge, Table, Td, Th } from "
 import { db, schema } from "@/db";
 import { formatDate, formatMoney } from "@/lib/format";
 import { packFor, requireWorkspace } from "@/lib/tenancy";
+import { payrollTabs } from "../tabs";
 
 export const metadata: Metadata = { title: "Final settlements" };
 
@@ -45,11 +46,7 @@ export default async function SettlementsPage() {
             ? "Full & final settlement on exit: pending salary, annual leave encashment, end-of-service gratuity (Art. 51) and loan recovery."
             : "Full & final settlement on exit: pending salary, earned leave encashment, gratuity (Payment of Gratuity Act) and loan recovery."
         }
-        tabs={[
-          { href: "/app/payroll", label: "Runs" },
-          { href: "/app/payroll/loans", label: "Loans & advances" },
-          { href: "/app/payroll/settlements", label: "Final settlements", active: true },
-        ]}
+        tabs={payrollTabs(ws.org.country, "settlements")}
       />
 
       <div className="mb-6 grid gap-4 sm:grid-cols-3">

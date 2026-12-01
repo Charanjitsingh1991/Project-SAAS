@@ -3,10 +3,11 @@
  * - Pending salary: monthly gross ÷ calendar days in the exit month × unpaid days worked (same proration as payroll).
  * - Leave encashment: UAE monthly basic ÷ 30 per day (Decree-Law 33/2021); India monthly basic ÷ 26 per day (common practice,
  *   mirroring the 26 working-day convention of the Gratuity Act).
- * - Gratuity: India Payment of Gratuity Act (indiaGratuity); UAE Art. 51 (uaeGratuity). UAE nationals get none (GPSSA pension).
+ * - Gratuity: India Payment of Gratuity Act (indiaGratuity); UAE Art. 51 (uaeGratuity). UAE and GCC nationals get none (covered by GPSSA / ADPF / home-country pension).
  * - Loan recovery: outstanding balance of active loans/advances. A negative net means the employee owes the company.
  */
 import { indiaGratuity } from "./payroll";
+import { GCC_NATIONALITY_SCHEME } from "./payroll-pension-ae";
 import { uaeComponents, uaeGratuity, type UaeComponents } from "./payroll-ae";
 
 export type SettlementInput = {
@@ -92,13 +93,13 @@ export function computeSettlement(i: SettlementInput): SettlementResult {
   const unpaidDays = Math.min(Math.max(i.unpaidDays, 0), dim);
   const leaveDays = Math.max(i.leaveDays, 0);
   const uae = i.country === "AE";
-  const national = uae && i.nationality === "AE";
+  const national = uae && (i.nationality === "AE" || !!GCC_NATIONALITY_SCHEME[i.nationality ?? ""]);
 
   const pendingSalary = Math.round((gross / dim) * unpaidDays);
   const leaveDivisor = uae ? 30 : 26;
   const leaveEncashment = Math.round((basic / leaveDivisor) * leaveDays);
   const g = national
-    ? { amount: 0, note: "UAE national: no end-of-service gratuity — covered by GPSSA pension." }
+    ? { amount: 0, note: "UAE / GCC national: no end-of-service gratuity — covered by the national pension scheme (GPSSA, ADPF or home-country)." }
     : uae
       ? uaeGratuity(basic, serviceDays)
       : indiaGratuity(basic, serviceDays);

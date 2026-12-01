@@ -214,6 +214,8 @@ export const employees = sqliteTable(
     iban: text("iban"),
     bankName: text("bank_name"),
     bankRoutingCode: text("bank_routing_code"),
+    /** UAE pension scheme override (gpssa, adpf, gcc_sa, gcc_kw, gcc_bh, gcc_om, gcc_qa, none); null = suggest from nationality and work emirate. */
+    pensionScheme: text("pension_scheme"),
     /** Device user ID (PIN) on biometric attendance terminals; unique per workspace. */
     biometricId: text("biometric_id"),
     /** Shift used on working days when no roster entry exists (references shifts.id). */
@@ -1952,4 +1954,49 @@ export const keyResultCheckins = sqliteTable(
     createdAt: createdAt(),
   },
   (t) => [index("kr_checkins_kr").on(t.keyResultId, t.createdAt)],
+);
+
+// --- Payroll completion ---
+/** India: an employee's tax regime choice and investment declarations for one financial year (fy = start year, 2026 = FY 2026-27). */
+export const taxDeclarations = sqliteTable(
+  "tax_declarations",
+  {
+    id: id(),
+    orgId: orgId(),
+    employeeId: integer("employee_id")
+      .notNull()
+      .references(() => employees.id, { onDelete: "cascade" }),
+    fy: integer("fy").notNull(),
+    regime: text("regime", { enum: ["new", "old"] }).notNull().default("new"),
+    status: text("status", { enum: ["declared", "proof_submitted", "verified"] }).notNull().default("declared"),
+    /** JSON of declared amounts (minor units) plus flags selfSenior / parentsSenior / rentMetro / landlordPan. */
+    declared: text("declared").notNull().default("{}"),
+    /** JSON of HR-verified amounts (minor units), same keys as `declared`. */
+    verified: text("verified").notNull().default("{}"),
+    proofNote: text("proof_note"),
+    hrNote: text("hr_note"),
+    proofSubmittedAt: integer("proof_submitted_at", { mode: "timestamp" }),
+    verifiedAt: integer("verified_at", { mode: "timestamp" }),
+    verifiedBy: integer("verified_by").references(() => users.id, { onDelete: "set null" }),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+      .notNull()
+      .default(sql`(unixepoch())`),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("tax_decl_emp_fy").on(t.orgId, t.employeeId, t.fy), index("tax_decl_org_fy").on(t.orgId, t.fy)],
+);
+
+/** India: when employees may declare and submit proofs for a financial year (defaults apply when no row exists). */
+export const taxDeclarationWindows = sqliteTable(
+  "tax_declaration_windows",
+  {
+    id: id(),
+    orgId: orgId(),
+    fy: integer("fy").notNull(),
+    declareFrom: text("declare_from").notNull(),
+    declareTo: text("declare_to").notNull(),
+    proofFrom: text("proof_from").notNull(),
+    proofTo: text("proof_to").notNull(),
+  },
+  (t) => [uniqueIndex("tax_decl_window_org_fy").on(t.orgId, t.fy)],
 );
