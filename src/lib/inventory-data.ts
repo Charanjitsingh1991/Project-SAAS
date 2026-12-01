@@ -1,9 +1,9 @@
 import "server-only";
-import { and, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, or, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { COVER_WINDOW_DAYS } from "./inventory";
 
-/** On-hand (all warehouses) and 30-day outflow (sale + issue) per product. */
+/** On-hand (all warehouses) and 30-day outflow (sale + issue + production consumption) per product. */
 export async function stockStats(orgId: number) {
   const since = new Date(Date.now() - COVER_WINDOW_DAYS * 86_400_000);
   const [levels, outflow] = await Promise.all([
@@ -15,7 +15,7 @@ export async function stockStats(orgId: number) {
     db
       .select({ productId: schema.stockMovements.productId, q: sql<number>`coalesce(sum(-${schema.stockMovements.quantity}), 0)` })
       .from(schema.stockMovements)
-      .where(and(eq(schema.stockMovements.orgId, orgId), inArray(schema.stockMovements.type, ["sale", "issue"]), gte(schema.stockMovements.createdAt, since)))
+      .where(and(eq(schema.stockMovements.orgId, orgId), inArray(schema.stockMovements.type, ["sale", "issue", "production_out"]), gte(schema.stockMovements.createdAt, since)))
       .groupBy(schema.stockMovements.productId),
   ]);
   const onHand = new Map(levels.map((l) => [l.productId, Number(l.q)]));
@@ -37,4 +37,16 @@ export async function getWarehouses(orgId: number) {
 
 export async function getVendors(orgId: number) {
   return db.select().from(schema.vendors).where(eq(schema.vendors.orgId, orgId)).orderBy(schema.vendors.name);
+}
+
+/** Exact barcode / SKU lookup for scanner input (keyboard wedge scanners type the code then Enter). */
+export async function findProductByCode(orgId: number, code: string) {
+  const c = code.trim();
+  if (!c) return null;
+  const [p] = await db
+    .select()
+    .from(schema.products)
+    .where(and(eq(schema.products.orgId, orgId), or(eq(schema.products.barcode, c), sql`lower(${schema.products.sku}) = lower(${c})`)))
+    .limit(1);
+  return p ?? null;
 }

@@ -1,5 +1,8 @@
 import Link from "next/link";
 import { Download } from "lucide-react";
+import { Badge } from "@/components/app/ui";
+import { formatDate } from "@/lib/format";
+import { expiryStatus } from "@/lib/inventory-batches";
 import { cn } from "@/lib/utils";
 import { fmtQty } from "@/lib/inventory";
 
@@ -39,3 +42,9 @@ export function Qty({ value, low, className }: { value: number; low?: boolean; c
 }
 
 export const filterInput = "h-10 rounded-full border border-line bg-paper/60 px-4 text-sm outline-none focus:border-ink";
+
+export function ExpiryBadge({ expiry, today }: { expiry: string | null; today: string }) {
+  const s = expiryStatus(expiry, today, 30);
+  if (s === "none") return <span className="text-ink-mute">—</span>;
+  return <Badge tone={s === "expired" ? "rose" : s === "expiring" ? "butter" : "card"}>{s === "ok" ? formatDate(expiry) : `${s === "expired" ? "Expired" : "Expiring"} ${formatDate(expiry)}`}</Badge>;
+}

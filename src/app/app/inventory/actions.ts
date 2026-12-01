@@ -5,13 +5,15 @@ import { refresh } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { db, schema } from "@/db";
-import { UNITS } from "@/db/schema";
+import { TRACKING_MODES, UNITS } from "@/db/schema";
 import { ctxOf, logActivity } from "@/lib/activity";
 import type { FormState } from "@/lib/definitions";
 import { formObject, todayYmd, toMinor } from "@/lib/format";
 import { computePoTotals, isLowStock, suggestedQty } from "@/lib/inventory";
 import { getProductsWithStock } from "@/lib/inventory-data";
 import { taxOf } from "@/lib/money";
+import { adoptExistingStock, type Alloc, type TrackingIn } from "@/lib/batches";
+import { parseSerialList, serialListError } from "@/lib/inventory-batches";
 import { completeStockCount, receivePurchaseOrder } from "@/lib/posting";
 import { nextNumber } from "@/lib/sequence";
 import { defaultWarehouseId, moveStock } from "@/lib/stock";
@@ -46,6 +48,52 @@ async function loadProduct(orgId: number, id: number) {
 function allowedRate(ws: Ws, rate: number) {
   return packFor(ws).tax.rates.some((r) => r.rate === rate);
 }
+const trackingFields = {
+  batchNo: z.string().trim().max(60).optional(),
+  mfgDate: ymd.optional(),
+  expiryDate: ymd.optional(),
+  serials: z.string().max(20000).optional(),
+};
+
+type TrackingMode = (typeof TRACKING_MODES)[number];
+type TrackingForm = { batchNo?: string; mfgDate?: string; expiryDate?: string; serials?: string };
+
+/** Batch / serial details for stock entering a tracked product. Batch numbers are optional (auto-generated); serials are required. */
+function incomingTracking(mode: TrackingMode, d: TrackingForm, qty: number): { error?: string; tracking?: TrackingIn[] } {
+  if (mode === "none") return {};
+  if (d.mfgDate && d.expiryDate && d.expiryDate < d.mfgDate) return { error: "Expiry date is before the manufacturing date." };
+  if (mode === "batch") return { tracking: [{ batchNo: d.batchNo, mfgDate: d.mfgDate ?? null, expiryDate: d.expiryDate ?? null, quantity: qty }] };
+  const serials = parseSerialList(d.serials);
+  const problem = serialListError(serials, qty);
+  return problem ? { error: problem } : { tracking: [{ serials }] };
+}
+
+/** Optional manual selection for outgoing stock: one batch, or a list of serial numbers. */
+async function outgoingPicks(orgId: number, product: { id: number; trackingMode: TrackingMode }, warehouseId: number, raw: { pickBatch?: string; pickSerials?: string }, qty: number): Promise<{ error?: string; picks?: Alloc[] }> {
+  if (product.trackingMode === "batch" && raw.pickBatch) {
+    const batchId = Number(raw.pickBatch);
+    const [b] = await db.select({ id: schema.stockBatches.id }).from(schema.stockBatches).where(and(eq(schema.stockBatches.id, batchId), eq(schema.stockBatches.orgId, orgId), eq(schema.stockBatches.productId, product.id))).limit(1);
+    if (!b) return { error: "Choose a valid batch." };
+    return { picks: [{ batchId, quantity: qty }] };
+  }
+  if (product.trackingMode === "serial") {
+    const serials = parseSerialList(raw.pickSerials);
+    if (!serials.length) return {};
+    const rows = await db
+      .select({ id: schema.stockSerials.id, serialNo: schema.stockSerials.serialNo })
+      .from(schema.stockSerials)
+      .where(and(eq(schema.stockSerials.orgId, orgId), eq(schema.stockSerials.productId, product.id), eq(schema.stockSerials.status, "in_stock"), eq(schema.stockSerials.warehouseId, warehouseId), inArray(schema.stockSerials.serialNo, serials)));
+    if (rows.length !== new Set(serials).size) return { error: "One or more serial numbers aren't in stock in that warehouse." };
+    if (rows.length !== qty) return { error: `Select exactly ${qty} serial number${qty === 1 ? "" : "s"}.` };
+    return { picks: rows.map((r) => ({ serialId: r.id, quantity: 1 })) };
+  }
+  return {};
+}
+
+async function onHandOf(productId: number) {
+  const [r] = await db.select({ q: sql<number>`coalesce(sum(${schema.stockLevels.quantity}), 0)` }).from(schema.stockLevels).where(eq(schema.stockLevels.productId, productId));
+  return Number(r?.q ?? 0);
+}
 async function stockIn(productId: number, warehouseId: number) {
   const [r] = await db
     .select({ q: schema.stockLevels.quantity })
@@ -71,6 +119,9 @@ const ProductSchema = z.object({
   preferredVendorId: optId,
   openingQty: z.coerce.number().min(0).optional(),
   openingWarehouseId: optId,
+  trackingMode: z.enum(TRACKING_MODES).default("none"),
+  shelfLifeDays: z.coerce.number().int().min(1).max(36500).optional(),
+  ...trackingFields,
 });
 
 async function skuTaken(orgId: number, sku: string, exceptId?: number) {
@@ -98,7 +149,10 @@ export async function createProduct(_: FormState, formData: FormData): Promise<F
   if (d.openingWarehouseId && !(await ownsWarehouse(orgId, d.openingWarehouseId))) errors.openingWarehouseId = ["Choose a valid warehouse."];
   const taxRate = d.taxRate ?? defaultTaxRate(packFor(ws));
   if (!allowedRate(ws, taxRate)) errors.taxRate = [`Pick a valid ${packFor(ws).tax.name} rate.`];
-  if (Object.keys(errors).length) return { errors, message: "Please fix the highlighted fields." };
+  const mode: TrackingMode = bool(raw.trackStock) ? d.trackingMode : "none";
+  const opening = d.openingQty && d.openingQty > 0 ? incomingTracking(mode, d, d.openingQty) : {};
+  if (opening.error) errors[mode === "serial" ? "serials" : "expiryDate"] = [opening.error];
+  if (Object.keys(errors).length) return { errors, message: errors.serials?.[0] ?? errors.expiryDate?.[0] ?? "Please fix the highlighted fields." };
 
   const [p] = await db
     .insert(schema.products)
@@ -116,6 +170,8 @@ export async function createProduct(_: FormState, formData: FormData): Promise<F
       reorderQty: d.reorderQty,
       preferredVendorId: d.preferredVendorId ?? null,
       trackStock: bool(raw.trackStock),
+      trackingMode: mode,
+      shelfLifeDays: mode === "batch" ? (d.shelfLifeDays ?? null) : null,
       active: true,
     })
     .returning({ id: schema.products.id });
@@ -123,7 +179,7 @@ export async function createProduct(_: FormState, formData: FormData): Promise<F
   const ctx = ctxOf(ws);
   if (d.openingQty && d.openingQty > 0) {
     const warehouseId = d.openingWarehouseId ?? (await defaultWarehouseId(orgId));
-    await moveStock(ctx, { productId: p.id, warehouseId, quantity: d.openingQty, type: "opening", unitCost: cost, reference: "Opening stock", sourceType: "manual" });
+    await moveStock(ctx, { productId: p.id, warehouseId, quantity: d.openingQty, type: "opening", unitCost: cost, reference: "Opening stock", sourceType: "manual", tracking: opening.tracking });
   }
   await logActivity(ctx, { module: "inventory", entityType: "product", entityId: p.id, action: "created", summary: `Added product ${d.name} (${d.sku})` });
   refresh();
@@ -161,7 +217,11 @@ export async function updateProduct(_: FormState, formData: FormData): Promise<F
   const taxRate = d.taxRate ?? product.taxRate;
   // Keep a legacy rate the product already has; otherwise it must be one of the country's rates.
   if (taxRate !== product.taxRate && !allowedRate(ws, taxRate)) errors.taxRate = [`Pick a valid ${packFor(ws).tax.name} rate.`];
-  if (Object.keys(errors).length) return { errors, message: "Please fix the highlighted fields." };
+  const mode: TrackingMode = bool(raw.trackStock) ? d.trackingMode : "none";
+  if (mode !== "none" && product.trackingMode !== "none" && mode !== product.trackingMode && (await onHandOf(id)) !== 0) {
+    errors.trackingMode = ["Batch and serial tracking can't be switched while the product has stock. Adjust stock to zero first."];
+  }
+  if (Object.keys(errors).length) return { errors, message: errors.trackingMode?.[0] ?? "Please fix the highlighted fields." };
 
   await db
     .update(schema.products)
@@ -178,9 +238,14 @@ export async function updateProduct(_: FormState, formData: FormData): Promise<F
       reorderQty: d.reorderQty,
       preferredVendorId: d.preferredVendorId ?? null,
       trackStock: bool(raw.trackStock),
+      trackingMode: mode,
+      shelfLifeDays: mode === "batch" ? (d.shelfLifeDays ?? null) : null,
       active: bool(raw.active),
     })
     .where(and(eq(schema.products.id, id), eq(schema.products.orgId, orgId)));
+  if (mode !== "none" && product.trackingMode === "none") {
+    await adoptExistingStock(ctxOf(ws), { id, sku: d.sku, trackingMode: mode, costPrice: cost, shelfLifeDays: null });
+  }
   await logActivity(ctxOf(ws), { module: "inventory", entityType: "product", entityId: id, action: "updated", summary: `Updated product ${d.name}` });
   refresh();
   return { ok: true, message: "Product saved." };
@@ -188,10 +253,20 @@ export async function updateProduct(_: FormState, formData: FormData): Promise<F
 
 /* ───────────── Stock actions (adjust / issue / transfer) ───────────── */
 
+const pickFields = { pickBatch: z.string().trim().optional(), pickSerials: z.string().max(20000).optional() };
+const errorOf = (e: unknown): FormState => ({ message: e instanceof Error ? e.message : "Couldn't move stock." });
+
 export async function adjustStock(_: FormState, formData: FormData): Promise<FormState> {
   const ws = await requireWorkspace({ module: "inventory" });
   const parsed = z
-    .object({ productId: z.coerce.number().int().positive(), warehouseId: z.coerce.number().int().positive(), quantity: qtyNum, reason: z.string().trim().min(1, "Give a reason.").max(300) })
+    .object({
+      productId: z.coerce.number().int().positive(),
+      warehouseId: z.coerce.number().int().positive(),
+      quantity: qtyNum,
+      reason: z.string().trim().min(1, "Give a reason.").max(300),
+      ...trackingFields,
+      ...pickFields,
+    })
     .safeParse(formObject(formData));
   if (!parsed.success) return fail(parsed.error);
   const d = parsed.data;
@@ -199,7 +274,23 @@ export async function adjustStock(_: FormState, formData: FormData): Promise<For
   if (!product) return { message: "Product not found." };
   if (!(await ownsWarehouse(ws.org.id, d.warehouseId))) return { errors: { warehouseId: ["Choose a valid warehouse."] }, message: "Please fix the highlighted fields." };
 
-  await moveStock(ctxOf(ws), { productId: d.productId, warehouseId: d.warehouseId, quantity: d.quantity, type: "adjustment", reference: "Adjustment", sourceType: "manual", note: d.reason });
+  let tracking: TrackingIn[] | undefined;
+  let allocations: Alloc[] | undefined;
+  if (d.quantity > 0) {
+    const t = incomingTracking(product.trackingMode, d, d.quantity);
+    if (t.error) return { errors: { [product.trackingMode === "serial" ? "serials" : "expiryDate"]: [t.error] }, message: t.error };
+    tracking = t.tracking;
+  } else {
+    const p = await outgoingPicks(ws.org.id, product, d.warehouseId, d, -d.quantity);
+    if (p.error) return { message: p.error };
+    allocations = p.picks;
+  }
+
+  try {
+    await moveStock(ctxOf(ws), { productId: d.productId, warehouseId: d.warehouseId, quantity: d.quantity, type: "adjustment", reference: "Adjustment", sourceType: "manual", note: d.reason, tracking, allocations });
+  } catch (e) {
+    return errorOf(e);
+  }
   await logActivity(ctxOf(ws), { module: "inventory", entityType: "product", entityId: d.productId, action: "adjusted", summary: `Adjusted ${product.name} by ${d.quantity > 0 ? "+" : ""}${d.quantity} (${d.reason})` });
   refresh();
   return { ok: true, message: "Stock adjusted." };
@@ -208,15 +299,21 @@ export async function adjustStock(_: FormState, formData: FormData): Promise<For
 export async function issueStock(_: FormState, formData: FormData): Promise<FormState> {
   const ws = await requireWorkspace({ module: "inventory" });
   const parsed = z
-    .object({ productId: z.coerce.number().int().positive(), warehouseId: z.coerce.number().int().positive(), quantity: posQty, note: z.string().trim().max(300).optional() })
+    .object({ productId: z.coerce.number().int().positive(), warehouseId: z.coerce.number().int().positive(), quantity: posQty, note: z.string().trim().max(300).optional(), ...pickFields })
     .safeParse(formObject(formData));
   if (!parsed.success) return fail(parsed.error);
   const d = parsed.data;
   const product = await loadProduct(ws.org.id, d.productId);
   if (!product) return { message: "Product not found." };
   if (!(await ownsWarehouse(ws.org.id, d.warehouseId))) return { errors: { warehouseId: ["Choose a valid warehouse."] }, message: "Please fix the highlighted fields." };
+  const p = await outgoingPicks(ws.org.id, product, d.warehouseId, d, d.quantity);
+  if (p.error) return { message: p.error };
 
-  await moveStock(ctxOf(ws), { productId: d.productId, warehouseId: d.warehouseId, quantity: -d.quantity, type: "issue", reference: "Issue", sourceType: "manual", note: d.note ?? null });
+  try {
+    await moveStock(ctxOf(ws), { productId: d.productId, warehouseId: d.warehouseId, quantity: -d.quantity, type: "issue", reference: "Issue", sourceType: "manual", note: d.note ?? null, allocations: p.picks });
+  } catch (e) {
+    return errorOf(e);
+  }
   await logActivity(ctxOf(ws), { module: "inventory", entityType: "product", entityId: d.productId, action: "issued", summary: `Issued ${d.quantity} × ${product.name}` });
   refresh();
   return { ok: true, message: "Stock issued." };
@@ -225,7 +322,7 @@ export async function issueStock(_: FormState, formData: FormData): Promise<Form
 export async function transferStock(_: FormState, formData: FormData): Promise<FormState> {
   const ws = await requireWorkspace({ module: "inventory" });
   const parsed = z
-    .object({ productId: z.coerce.number().int().positive(), fromId: z.coerce.number().int().positive(), toId: z.coerce.number().int().positive(), quantity: posQty })
+    .object({ productId: z.coerce.number().int().positive(), fromId: z.coerce.number().int().positive(), toId: z.coerce.number().int().positive(), quantity: posQty, ...pickFields })
     .safeParse(formObject(formData));
   if (!parsed.success) return fail(parsed.error);
   const d = parsed.data;
@@ -237,11 +334,26 @@ export async function transferStock(_: FormState, formData: FormData): Promise<F
   if (!(await ownsWarehouse(orgId, d.toId))) return { errors: { toId: ["Choose a valid warehouse."] }, message: "Please fix the highlighted fields." };
   const available = await stockIn(d.productId, d.fromId);
   if (d.quantity > available) return { errors: { quantity: [`Only ${available} available in the source warehouse.`] }, message: "Not enough stock to transfer." };
+  const p = await outgoingPicks(orgId, product, d.fromId, d, d.quantity);
+  if (p.error) return { message: p.error };
 
   const ref = `TRF-${Date.now()}`;
   const ctx = ctxOf(ws);
-  await moveStock(ctx, { productId: d.productId, warehouseId: d.fromId, quantity: -d.quantity, type: "transfer_out", reference: ref, sourceType: "transfer" });
-  await moveStock(ctx, { productId: d.productId, warehouseId: d.toId, quantity: d.quantity, type: "transfer_in", reference: ref, sourceType: "transfer" });
+  try {
+    const out = await moveStock(ctx, { productId: d.productId, warehouseId: d.fromId, quantity: -d.quantity, type: "transfer_out", reference: ref, sourceType: "transfer", allocations: p.picks });
+    // The same batches / serials arrive at the destination.
+    await moveStock(ctx, {
+      productId: d.productId,
+      warehouseId: d.toId,
+      quantity: d.quantity,
+      type: "transfer_in",
+      reference: ref,
+      sourceType: "transfer",
+      allocations: product.trackingMode === "none" ? undefined : out.allocations,
+    });
+  } catch (e) {
+    return errorOf(e);
+  }
   await logActivity(ctx, { module: "inventory", entityType: "product", entityId: d.productId, action: "transferred", summary: `Transferred ${d.quantity} × ${product.name} (${ref})` });
   refresh();
   return { ok: true, message: `Transferred (${ref}).` };
@@ -530,7 +642,53 @@ export async function receivePo(formData: FormData) {
   const id = Number(formData.get("id"));
   const po = await loadPo(ws.org.id, id);
   if (!po) redirect(`${BASE}/purchase-orders`);
-  const err = await receivePurchaseOrder(ctxOf(ws), id, todayYmd());
+  const bad = (m: string) => redirect(poUrl(id, `?error=${encodeURIComponent(m)}`));
+
+  if (po.status === "ordered") {
+    // Capture batch / serial details for tracked products before the stock is received.
+    const lines = await db
+      .select({ line: schema.purchaseOrderLines, sku: schema.products.sku, mode: schema.products.trackingMode })
+      .from(schema.purchaseOrderLines)
+      .innerJoin(schema.products, eq(schema.purchaseOrderLines.productId, schema.products.id))
+      .where(and(eq(schema.purchaseOrderLines.poId, id), eq(schema.purchaseOrderLines.orgId, ws.org.id)));
+    const seen = new Map<number, Set<string>>();
+    for (const { line, sku, mode } of lines) {
+      if (mode === "none") continue;
+      const field = (k: string) => String(formData.get(`${k}_${line.id}`) ?? "").trim();
+      if (mode === "batch") {
+        const mfg = field("mfg");
+        const exp = field("exp");
+        if ((mfg && !/^\d{4}-\d{2}-\d{2}$/.test(mfg)) || (exp && !/^\d{4}-\d{2}-\d{2}$/.test(exp))) bad(`${sku}: pick valid dates.`);
+        if (mfg && exp && exp < mfg) bad(`${sku}: expiry is before the manufacturing date.`);
+        if (field("batch").length > 60) bad(`${sku}: batch number is too long.`);
+        await db.update(schema.purchaseOrderLines).set({ batchNo: field("batch") || null, mfgDate: mfg || null, expiryDate: exp || null }).where(eq(schema.purchaseOrderLines.id, line.id));
+      } else {
+        const serials = parseSerialList(field("serials"));
+        const problem = serialListError(serials, line.quantity);
+        if (problem) bad(`${sku}: ${problem}`);
+        const used = seen.get(line.productId) ?? new Set<string>();
+        for (const sn of serials) {
+          if (used.has(sn.toLowerCase())) bad(`${sku}: serial ${sn} appears on more than one line.`);
+          used.add(sn.toLowerCase());
+        }
+        seen.set(line.productId, used);
+        const clash = await db
+          .select({ serialNo: schema.stockSerials.serialNo })
+          .from(schema.stockSerials)
+          .where(and(eq(schema.stockSerials.orgId, ws.org.id), eq(schema.stockSerials.productId, line.productId), inArray(schema.stockSerials.serialNo, serials)))
+          .limit(3);
+        if (clash.length) bad(`${sku}: serial ${clash.map((c) => c.serialNo).join(", ")} already exists.`);
+        await db.update(schema.purchaseOrderLines).set({ serials: serials.join("\n") }).where(eq(schema.purchaseOrderLines.id, line.id));
+      }
+    }
+  }
+
+  let err: string | null;
+  try {
+    err = await receivePurchaseOrder(ctxOf(ws), id, todayYmd());
+  } catch (e) {
+    err = e instanceof Error ? e.message : "Couldn't receive this purchase order.";
+  }
   redirect(poUrl(id, err ? `?error=${encodeURIComponent(err)}` : "?received=1"));
 }
 

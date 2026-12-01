@@ -6,9 +6,11 @@ import { defaultTaxRate, packOf, type CountryCode } from "@/lib/countries";
 import { addDaysYmd, todayYmd } from "@/lib/format";
 import { computePoTotals } from "@/lib/inventory";
 import { taxOf } from "@/lib/money";
+import { completeProductionOrder, createProductionOrder, releaseProductionOrder, saveBom } from "@/lib/manufacturing";
 import { receivePurchaseOrder } from "@/lib/posting";
 import { nextNumber } from "@/lib/sequence";
 import { defaultWarehouseId, moveStock } from "@/lib/stock";
+import { newPortalToken } from "@/lib/vendor-portal";
 
 const DAY = 86_400_000;
 const minor = (n: number) => Math.round(n * 100);
@@ -219,4 +221,176 @@ export async function seedInventory(ctx: Ctx): Promise<void> {
 
   await dated(14, { productId: ids["ELEC-005"], warehouseId: main, quantity: -2, type: "adjustment", reference: "Adjustment", sourceType: "manual", note: "Damaged in handling" });
   await dated(8, { productId: ids["PACK-002"], warehouseId: main, quantity: 3, type: "adjustment", reference: "Adjustment", sourceType: "manual", note: "Cycle count correction" });
+
+  await seedTrackingAndManufacturing(ctx, { country: country.code, barcodePrefix: local.barcodePrefix, main, second: blr.id, ids, rate });
+  await seedVendorPortal(ctx, { country: country.code, vendorId: furn });
+}
+
+/* ───────────── Batches, serials, manufacturing ───────────── */
+
+/** [cost, price] per country in major units. */
+const TRACKED_PRICES: Record<string, Record<CountryCode, [number, number]>> = {
+  "FOOD-001": { IN: [620, 950], AE: [28, 45] },
+  "CONS-005": { IN: [95, 160], AE: [4.5, 8] },
+  "ELEC-006": { IN: [52_000, 68_999], AE: [2300, 2999] },
+  "KIT-001": { IN: [0, 650], AE: [0, 32] },
+  "KIT-002": { IN: [0, 1450], AE: [0, 69] },
+};
+const LABOUR: Record<CountryCode, { kit: [number, number]; premium: [number, number] }> = { IN: { kit: [40, 15], premium: [90, 30] }, AE: { kit: [2, 0.8], premium: [4.5, 1.5] } };
+
+async function seedTrackingAndManufacturing(
+  ctx: Ctx,
+  o: { country: CountryCode; barcodePrefix: string; main: number; second: number; ids: Record<string, number>; rate: (gst: number) => number },
+) {
+  const orgId = ctx.orgId;
+  const { main, second, ids } = o;
+  const add = async (p: { sku: string; name: string; category: string; gst: number; tracking: "none" | "batch" | "serial"; shelfLifeDays?: number; unit?: "pcs" | "box"; rl: number; rq: number }, n: number) => {
+    const [cost, price] = TRACKED_PRICES[p.sku][o.country];
+    const [row] = await db
+      .insert(schema.products)
+      .values({
+        orgId,
+        name: p.name,
+        sku: p.sku,
+        barcode: `${o.barcodePrefix}9${String(n).padStart(6, "0")}`,
+        category: p.category,
+        unit: p.unit ?? "pcs",
+        costPrice: minor(cost),
+        sellingPrice: minor(price),
+        taxRate: o.rate(p.gst),
+        reorderLevel: p.rl,
+        reorderQty: p.rq,
+        trackStock: true,
+        trackingMode: p.tracking,
+        shelfLifeDays: p.shelfLifeDays ?? null,
+        active: true,
+      })
+      .returning({ id: schema.products.id });
+    ids[p.sku] = row.id;
+    return { id: row.id, cost: minor(cost) };
+  };
+  const today = todayYmd();
+
+  // Batch-tracked, with one batch close to expiry and one already expired.
+  const coffee = await add({ sku: "FOOD-001", name: "Instant Coffee Sachets (box of 100)", category: "Consumables", gst: 12, tracking: "batch", shelfLifeDays: 365, unit: "box", rl: 15, rq: 60 }, 1);
+  const open = (productId: number, warehouseId: number, quantity: number, unitCost: number, batchNo: string, mfgDate: string, expiryDate: string) =>
+    moveStock(ctx, { productId, warehouseId, quantity, type: "opening", unitCost, reference: "Opening stock", sourceType: "manual", tracking: [{ batchNo, mfgDate, expiryDate, quantity }] });
+  await open(coffee.id, main, 10, coffee.cost, "COF-2511A", addDaysYmd(today, -330), addDaysYmd(today, -5));
+  await open(coffee.id, main, 24, coffee.cost, "COF-2612B", addDaysYmd(today, -60), addDaysYmd(today, 12));
+  await open(coffee.id, main, 40, coffee.cost, "COF-2701C", addDaysYmd(today, -20), addDaysYmd(today, 75));
+  await open(coffee.id, second, 20, coffee.cost, "COF-2701C", addDaysYmd(today, -20), addDaysYmd(today, 75));
+  // First-expiry-first-out: this draws from the oldest batch first.
+  await moveStock(ctx, { productId: coffee.id, warehouseId: main, quantity: -4, type: "issue", reference: "Issue", sourceType: "manual", note: "Pantry restock — write-off of oldest lot" });
+
+  const spray = await add({ sku: "CONS-005", name: "Surface Disinfectant Spray 500 ml", category: "Consumables", gst: 18, tracking: "batch", shelfLifeDays: 540, rl: 20, rq: 100 }, 2);
+  await open(spray.id, main, 45, spray.cost, "SPR-2607", addDaysYmd(today, -500), addDaysYmd(today, 26));
+  await open(spray.id, main, 120, spray.cost, "SPR-2701", addDaysYmd(today, -45), addDaysYmd(today, 495));
+
+  // Serial-tracked laptops: transfer two to the second warehouse and issue one (oldest serial first).
+  const laptop = await add({ sku: "ELEC-006", name: `Business Laptop 14"`, category: "Electronics", gst: 18, tracking: "serial", rl: 3, rq: 6 }, 3);
+  await moveStock(ctx, {
+    productId: laptop.id,
+    warehouseId: main,
+    quantity: 6,
+    type: "opening",
+    unitCost: laptop.cost,
+    reference: "Opening stock",
+    sourceType: "manual",
+    tracking: [{ serials: Array.from({ length: 6 }, (_, i) => `LT14-${String(i + 1).padStart(4, "0")}`) }],
+  });
+  const trf = `TRF-${Date.now()}-LT`;
+  const out = await moveStock(ctx, { productId: laptop.id, warehouseId: main, quantity: -2, type: "transfer_out", reference: trf, sourceType: "transfer" });
+  await moveStock(ctx, { productId: laptop.id, warehouseId: second, quantity: 2, type: "transfer_in", reference: trf, sourceType: "transfer", allocations: out.allocations });
+  await moveStock(ctx, { productId: laptop.id, warehouseId: main, quantity: -1, type: "issue", reference: "Issue", sourceType: "manual", note: "New joiner laptop" });
+
+  // Two-level bill of materials: Welcome Kit (Basic) is a sub-assembly of Welcome Kit (Premium).
+  const kit = await add({ sku: "KIT-001", name: "Welcome Kit (Basic)", category: "Consumables", gst: 18, tracking: "batch", rl: 0, rq: 0 }, 4);
+  const premium = await add({ sku: "KIT-002", name: "Welcome Kit (Premium)", category: "Consumables", gst: 18, tracking: "none", rl: 0, rq: 0 }, 5);
+  const L = LABOUR[o.country];
+  const basicBom = await saveBom(ctx, {
+    productId: kit.id,
+    name: "Basic kit assembly",
+    outputQty: 1,
+    labourCostPerUnit: minor(L.kit[0]),
+    overheadCostPerUnit: minor(L.kit[1]),
+    notes: "Pen box, paper and markers packed with tape.",
+    active: true,
+    lines: [
+      { componentId: ids["CONS-002"], quantity: 1, scrapPct: 0 },
+      { componentId: ids["CONS-001"], quantity: 2, scrapPct: 0 },
+      { componentId: ids["CONS-004"], quantity: 1, scrapPct: 0 },
+      { componentId: ids["PACK-003"], quantity: 1, scrapPct: 5 },
+    ],
+  });
+  const premiumBom = await saveBom(ctx, {
+    productId: premium.id,
+    name: "Premium kit assembly",
+    outputQty: 1,
+    labourCostPerUnit: minor(L.premium[0]),
+    overheadCostPerUnit: minor(L.premium[1]),
+    notes: "Basic kit plus a wireless mouse, boxed.",
+    active: true,
+    lines: [
+      { componentId: kit.id, quantity: 1, scrapPct: 0 },
+      { componentId: ids["ELEC-001"], quantity: 1, scrapPct: 0 },
+      { componentId: ids["PACK-001"], quantity: 1, scrapPct: 2 },
+    ],
+  });
+  if ("error" in basicBom || "error" in premiumBom) throw new Error("Seed BOMs failed");
+
+  const backdate = async (orderId: number, daysAgo: number) => {
+    const at = new Date(Date.now() - daysAgo * DAY);
+    await db.update(schema.stockMovements).set({ createdAt: at }).where(and(eq(schema.stockMovements.orgId, orgId), eq(schema.stockMovements.sourceType, "production_order"), eq(schema.stockMovements.sourceId, orderId)));
+    await db.update(schema.productionOrders).set({ completedAt: at, releasedAt: at }).where(eq(schema.productionOrders.id, orderId));
+  };
+  const build = async (bomId: number, quantity: number, daysAgo: number) => {
+    const res = await createProductionOrder(ctx, { bomId, quantity, warehouseId: main, plannedDate: addDaysYmd(today, -daysAgo), note: "Onboarding kits" });
+    if ("error" in res) throw new Error(res.error);
+    const rel = await releaseProductionOrder(ctx, res.id);
+    const done = rel ?? (await completeProductionOrder(ctx, res.id, { date: addDaysYmd(today, -daysAgo) }));
+    if (done) throw new Error(`Seed production failed: ${done}`);
+    await backdate(res.id, daysAgo);
+    return res.id;
+  };
+  await build(basicBom.id, 24, 6); // sub-assembly first …
+  await build(premiumBom.id, 10, 3); // … then the finished kit that consumes it
+
+  // A planned run waiting to be released.
+  await createProductionOrder(ctx, { bomId: basicBom.id, quantity: 12, warehouseId: main, plannedDate: addDaysYmd(today, 4), note: "Next intake batch" });
+}
+
+/** Portal link for the furniture vendor with an acknowledged, partly shipped purchase order. */
+async function seedVendorPortal(ctx: Ctx, o: { country: CountryCode; vendorId: number }) {
+  const orgId = ctx.orgId;
+  await db.update(schema.vendors).set({ portalToken: newPortalToken(), portalTokenAt: new Date() }).where(eq(schema.vendors.id, o.vendorId));
+  const [po] = await db
+    .select()
+    .from(schema.purchaseOrders)
+    .where(and(eq(schema.purchaseOrders.orgId, orgId), eq(schema.purchaseOrders.vendorId, o.vendorId), eq(schema.purchaseOrders.status, "ordered")))
+    .orderBy(desc(schema.purchaseOrders.id))
+    .limit(1);
+  if (!po) return;
+  const lines = await db.select().from(schema.purchaseOrderLines).where(eq(schema.purchaseOrderLines.poId, po.id)).orderBy(schema.purchaseOrderLines.id);
+  const committed = addDaysYmd(po.expectedDate ?? todayYmd(), 2);
+  const ackAt = new Date(Date.now() - 3 * DAY);
+  const carrier = o.country === "AE" ? "Aramex" : "Blue Dart";
+  const tracking = o.country === "AE" ? "AX-5521-0087" : "BD-77310245";
+  const first = lines[lines.length - 1];
+  const shipQty = first ? Math.min(first.quantity, 6) : 0;
+
+  await db
+    .update(schema.purchaseOrders)
+    .set({ vendorAcknowledgedAt: ackAt, vendorExpectedDate: committed, vendorNotes: "Chairs ship first; desks follow after powder-coating." })
+    .where(eq(schema.purchaseOrders.id, po.id));
+  const events: { kind: (typeof schema.VENDOR_EVENT_KINDS)[number]; message: string; daysAgo: number }[] = [
+    { kind: "acknowledged", message: "Acknowledged the purchase order", daysAgo: 3 },
+    { kind: "delivery_date", message: `Expected delivery ${committed}`, daysAgo: 3 },
+    { kind: "note", message: "Chairs ship first; desks follow after powder-coating.", daysAgo: 3 },
+  ];
+  if (first && shipQty > 0) {
+    await db.update(schema.purchaseOrderLines).set({ shippedQty: shipQty }).where(eq(schema.purchaseOrderLines.id, first.id));
+    await db.insert(schema.poShipments).values({ orgId, poId: po.id, vendorId: o.vendorId, carrier, trackingNo: tracking, shippedOn: addDaysYmd(todayYmd(), -1), items: JSON.stringify([{ lineId: first.id, quantity: shipQty }]), note: "First consignment" });
+    events.push({ kind: "shipped", message: `Shipped ${shipQty} units via ${carrier} — tracking ${tracking}`, daysAgo: 1 });
+  }
+  await db.insert(schema.vendorPortalEvents).values(events.map((e) => ({ orgId, poId: po.id, vendorId: o.vendorId, kind: e.kind, message: e.message, createdAt: new Date(Date.now() - e.daysAgo * DAY) })));
 }

@@ -4,12 +4,16 @@ import { notFound } from "next/navigation";
 import { and, desc, eq } from "drizzle-orm";
 import { Card, EmptyState, PageHeader, Stat, StatusBadge, Table, Td, Th } from "@/components/app/ui";
 import { db, schema } from "@/db";
-import { formatDate, formatMoney } from "@/lib/format";
+import { labelCode } from "@/lib/barcode";
+import { movementLots, productBatches, productSerials } from "@/lib/batches";
+import { formatDate, formatMoney, todayYmd } from "@/lib/format";
+import { listProductionOrders } from "@/lib/manufacturing";
 import { COVER_WINDOW_DAYS, daysOfCover, fmtQty, isLowStock, marginPct, withRunningBalance } from "@/lib/inventory";
 import { getVendors, getWarehouses, stockStats } from "@/lib/inventory-data";
 import { packFor, requireWorkspace } from "@/lib/tenancy";
+import { BarcodeSvg } from "../../_components/barcode-svg";
 import { MovementTable } from "../../_components/movement-table";
-import { Qty } from "../../_components/parts";
+import { ExpiryBadge, Qty } from "../../_components/parts";
 import { ProductForm } from "../../_components/product-form";
 import { inventoryTax } from "../../_components/tax";
 import { StockActionForms } from "../../_components/stock-forms";
@@ -28,7 +32,7 @@ export default async function ProductPage({ params }: { params: Promise<{ id: st
   const [product] = await db.select().from(schema.products).where(and(eq(schema.products.id, id), eq(schema.products.orgId, orgId))).limit(1);
   if (!product) notFound();
 
-  const [warehouses, vendors, levels, moves, poLines] = await Promise.all([
+  const [warehouses, vendors, levels, moves, poLines, batches, serials, builds, boms] = await Promise.all([
     getWarehouses(orgId),
     getVendors(orgId),
     db.select().from(schema.stockLevels).where(and(eq(schema.stockLevels.productId, id), eq(schema.stockLevels.orgId, orgId))),
@@ -62,7 +66,14 @@ export default async function ProductPage({ params }: { params: Promise<{ id: st
       .innerJoin(schema.vendors, eq(schema.purchaseOrders.vendorId, schema.vendors.id))
       .where(and(eq(schema.purchaseOrderLines.productId, id), eq(schema.purchaseOrderLines.orgId, orgId)))
       .orderBy(desc(schema.purchaseOrders.id)),
+    product.trackingMode === "batch" ? productBatches(orgId, id) : Promise.resolve([]),
+    product.trackingMode === "serial" ? productSerials(orgId, id) : Promise.resolve([]),
+    listProductionOrders(orgId, { productId: id, limit: 10 }),
+    db.select({ id: schema.boms.id, name: schema.boms.name, active: schema.boms.active }).from(schema.boms).where(and(eq(schema.boms.productId, id), eq(schema.boms.orgId, orgId))),
   ]);
+  const today = todayYmd();
+  const whName = new Map(warehouses.map((w) => [w.id, w.name]));
+  const batchesInStock = batches.filter((b) => b.total > 0);
 
   const levelOf = new Map(levels.map((l) => [l.warehouseId, l.quantity]));
   const onHand = levels.reduce((s, l) => s + l.quantity, 0);
@@ -70,10 +81,10 @@ export default async function ProductPage({ params }: { params: Promise<{ id: st
   const cover = daysOfCover(onHand, Math.max(0, outflow));
   const margin = marginPct(product.costPrice, product.sellingPrice);
   const hasReceipt = moves.some((m) => m.type === "receipt");
-  const ledger = withRunningBalance(moves)
-    .reverse()
-    .slice(0, 100)
-    .map((m) => ({ ...m, product: product.name, sku: product.sku }));
+  const recentMoves = withRunningBalance(moves).reverse().slice(0, 100);
+  const lots = await movementLots(orgId, recentMoves.map((m) => m.id));
+  const ledger = recentMoves.map((m) => ({ ...m, product: product.name, sku: product.sku, lots: lots.get(m.id) }));
+  const code = labelCode(product);
   const preferred = vendors.find((v) => v.id === product.preferredVendorId);
 
   return (
@@ -89,9 +100,14 @@ export default async function ProductPage({ params }: { params: Promise<{ id: st
         }
         tabs={INVENTORY_TABS("products")}
         actions={
-          <Link href="/app/inventory/products" className="text-sm text-ink-soft hover:text-ink">
-            ← All products
-          </Link>
+          <div className="flex flex-wrap items-center gap-3">
+            <Link href={`/app/inventory/labels?id=${product.id}${product.trackingMode === "batch" ? "&lots=1" : ""}`} className="inline-flex h-10 items-center rounded-full border border-ink/20 px-4 text-sm hover:border-ink">
+              Print labels
+            </Link>
+            <Link href="/app/inventory/products" className="text-sm text-ink-soft hover:text-ink">
+              ← All products
+            </Link>
+          </div>
         }
       />
 
@@ -119,6 +135,10 @@ export default async function ProductPage({ params }: { params: Promise<{ id: st
               </li>
             ))}
           </ul>
+          <div className="mt-4 border-t border-line pt-3">
+            <BarcodeSvg value={code} height={36} className="mx-auto max-w-56" />
+            <p className="mt-1 text-center font-mono text-[11px] tracking-widest text-ink-soft">{code}</p>
+          </div>
           {preferred && (
             <p className="mt-4 border-t border-line pt-3 text-sm text-ink-soft">
               Preferred vendor:{" "}
@@ -134,8 +154,128 @@ export default async function ProductPage({ params }: { params: Promise<{ id: st
       </div>
 
       <Card title="Stock actions" className="mt-6">
-        <StockActionForms productId={product.id} warehouses={warehouses} />
+        <StockActionForms
+          productId={product.id}
+          warehouses={warehouses}
+          trackingMode={product.trackingMode}
+          batches={batchesInStock.map((b) => ({ id: b.batchId, label: `${b.batchNo}${b.expiryDate ? ` · exp ${b.expiryDate}` : ""} · ${[...b.byWarehouse].map(([w, q]) => `${fmtQty(q)} @ ${whName.get(w) ?? w}`).join(", ")}` }))}
+        />
       </Card>
+
+      {product.trackingMode === "batch" && (
+        <Card title={`Batches (${batchesInStock.length} in stock)`} className="mt-6">
+          {batches.length === 0 ? (
+            <EmptyState title="No batches yet">Receive a purchase order or add stock with a batch number.</EmptyState>
+          ) : (
+            <Table>
+              <thead>
+                <tr>
+                  <Th>Batch</Th>
+                  <Th>Manufactured</Th>
+                  <Th>Expiry</Th>
+                  <Th>Warehouses</Th>
+                  <Th className="text-right">On hand</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {batches.map((b) => (
+                  <tr key={b.batchId}>
+                    <Td>
+                      <Link href={`/app/inventory/batches/${b.batchId}`} className="font-mono text-sm font-medium hover:underline">
+                        {b.batchNo}
+                      </Link>
+                    </Td>
+                    <Td className="text-ink-soft">{b.mfgDate ? formatDate(b.mfgDate) : "—"}</Td>
+                    <Td>
+                      <ExpiryBadge expiry={b.expiryDate} today={today} />
+                    </Td>
+                    <Td className="text-ink-soft">{[...b.byWarehouse].map(([w, q]) => `${whName.get(w) ?? w}: ${fmtQty(q)}`).join(" · ") || "—"}</Td>
+                    <Td className="text-right tabular-nums">{fmtQty(b.total)}</Td>
+                  </tr>
+                ))}
+              </tbody>
+            </Table>
+          )}
+        </Card>
+      )}
+
+      {product.trackingMode === "serial" && (
+        <Card title={`Serial numbers (${serials.filter((s) => s.status === "in_stock").length} in stock)`} className="mt-6">
+          {serials.length === 0 ? (
+            <EmptyState title="No serial numbers yet">Receive a purchase order or add stock with serial numbers.</EmptyState>
+          ) : (
+            <Table>
+              <thead>
+                <tr>
+                  <Th>Serial</Th>
+                  <Th>Status</Th>
+                  <Th>Warehouse</Th>
+                  <Th>Received</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {serials.map((sn) => (
+                  <tr key={sn.id}>
+                    <Td>
+                      <Link href={`/app/inventory/serials/${sn.id}`} className="font-mono text-sm font-medium hover:underline">
+                        {sn.serialNo}
+                      </Link>
+                    </Td>
+                    <Td className="text-ink-soft">{sn.status === "in_stock" ? "in stock" : "out"}</Td>
+                    <Td className="text-ink-soft">{sn.warehouseId ? (whName.get(sn.warehouseId) ?? "—") : "—"}</Td>
+                    <Td className="text-ink-soft">{formatDate(sn.receivedAt)}</Td>
+                  </tr>
+                ))}
+              </tbody>
+            </Table>
+          )}
+        </Card>
+      )}
+
+      {(boms.length > 0 || builds.length > 0) && (
+        <Card
+          title="Production"
+          className="mt-6"
+          actions={
+            boms[0] && (
+              <Link href={`/app/inventory/manufacturing/boms/${boms.find((b) => b.active)?.id ?? boms[0].id}`} className="text-sm text-ink-soft hover:text-ink">
+                View BOM →
+              </Link>
+            )
+          }
+        >
+          {builds.length === 0 ? (
+            <EmptyState title="Not produced yet">Create a production order from the Manufacturing tab.</EmptyState>
+          ) : (
+            <Table>
+              <thead>
+                <tr>
+                  <Th>Order</Th>
+                  <Th>Status</Th>
+                  <Th className="text-right">Qty</Th>
+                  <Th className="text-right">Unit cost</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {builds.map(({ order }) => (
+                  <tr key={order.id}>
+                    <Td>
+                      <Link href={`/app/inventory/manufacturing/orders/${order.id}`} className="font-medium hover:underline">
+                        {order.number}
+                      </Link>
+                    </Td>
+                    <Td>
+                      <StatusBadge value={order.status} />
+                    </Td>
+                    <Td className="text-right tabular-nums">{fmtQty(order.quantity)}</Td>
+                    <Td className="text-right tabular-nums">{order.status === "completed" ? formatMoney(order.unitCost, cur) : "—"}</Td>
+                  </tr>
+                ))}
+              </tbody>
+            </Table>
+          )}
+        </Card>
+      )}
 
       <Card title="Movement ledger" className="mt-6">
         {ledger.length === 0 ? <EmptyState title="No movements yet">Adjust stock or receive a purchase order.</EmptyState> : <MovementTable rows={ledger} showProduct={false} showBalance />}

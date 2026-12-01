@@ -1,15 +1,17 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { ActionButton } from "@/components/app/forms";
 import { PageHeader, StatusBadge } from "@/components/app/ui";
 import { db, schema } from "@/db";
-import { formatDate, formatMoney } from "@/lib/format";
+import { formatDate, formatDateTime, formatMoney } from "@/lib/format";
 import { fmtQty } from "@/lib/inventory";
 import { amountInWords } from "@/lib/money";
 import { packFor, requireWorkspace } from "@/lib/tenancy";
-import { cancelPo, deletePo, markPoOrdered, receivePo } from "../../actions";
+import { cancelPo, deletePo, markPoOrdered } from "../../actions";
+import { acceptVendorDate } from "../../portal-actions";
+import { ReceivePanel } from "../../_components/receive-panel";
 import { PrintButton } from "../../_components/print-button";
 import { ErrorBanner } from "../../_components/parts";
 import { INVENTORY_TABS } from "../../tabs";
@@ -36,11 +38,16 @@ export default async function PurchaseOrderPage({ params, searchParams }: { para
   const { po, vendor, warehouse } = row;
 
   const lines = await db
-    .select({ line: schema.purchaseOrderLines, name: schema.products.name, sku: schema.products.sku, unit: schema.products.unit })
+    .select({ line: schema.purchaseOrderLines, name: schema.products.name, sku: schema.products.sku, unit: schema.products.unit, barcode: schema.products.barcode, mode: schema.products.trackingMode })
     .from(schema.purchaseOrderLines)
     .innerJoin(schema.products, eq(schema.purchaseOrderLines.productId, schema.products.id))
     .where(eq(schema.purchaseOrderLines.poId, id))
     .orderBy(schema.purchaseOrderLines.id);
+  const [shipments, events] = await Promise.all([
+    db.select().from(schema.poShipments).where(and(eq(schema.poShipments.poId, id), eq(schema.poShipments.orgId, orgId))).orderBy(desc(schema.poShipments.id)),
+    db.select().from(schema.vendorPortalEvents).where(and(eq(schema.vendorPortalEvents.poId, id), eq(schema.vendorPortalEvents.orgId, orgId))).orderBy(desc(schema.vendorPortalEvents.id)).limit(20),
+  ]);
+  const hasPortalActivity = !!po.vendorAcknowledgedAt || !!po.vendorExpectedDate || !!po.vendorNotes || shipments.length > 0 || events.length > 0;
 
   return (
     <>
@@ -66,11 +73,6 @@ export default async function PurchaseOrderPage({ params, searchParams }: { para
                   </ActionButton>
                 </>
               )}
-              {po.status === "ordered" && (
-                <ActionButton action={receivePo} fields={{ id }} confirm={`Receive ${po.number} into ${warehouse.name}? Stock is added and a bill is created.`} className="h-10 bg-ink px-5 text-paper hover:bg-ink/85">
-                  Receive
-                </ActionButton>
-              )}
               {(po.status === "draft" || po.status === "ordered") && (
                 <ActionButton action={cancelPo} fields={{ id }} confirm={`Cancel ${po.number}?`} className="h-10 px-4">
                   Cancel PO
@@ -85,6 +87,79 @@ export default async function PurchaseOrderPage({ params, searchParams }: { para
           }
         />
         <ErrorBanner message={sp.error} />
+        {po.status === "ordered" && (
+          <ReceivePanel
+            poId={po.id}
+            poNumber={po.number}
+            warehouse={warehouse.name}
+            lines={lines.map(({ line, name, sku, unit, barcode, mode }) => ({
+              lineId: line.id,
+              productId: line.productId,
+              name,
+              sku,
+              unit,
+              quantity: line.quantity,
+              mode,
+              codes: [sku, ...(barcode ? [barcode] : [])],
+              batchNo: line.batchNo ?? "",
+              mfgDate: line.mfgDate ?? "",
+              expiryDate: line.expiryDate ?? "",
+              serials: line.serials ?? "",
+            }))}
+          />
+        )}
+        {(po.status === "ordered" || hasPortalActivity) && (
+          <section className="mb-6 rounded-[20px] border border-line bg-card p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="font-display text-lg font-semibold">Vendor portal</h2>
+              <Link href={`/app/inventory/vendors/${vendor.id}`} className="text-sm text-ink-soft hover:text-ink">
+                {vendor.portalToken ? "Manage portal link →" : "Create portal link →"}
+              </Link>
+            </div>
+            <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-3">
+              <div>
+                <dt className="text-ink-soft">Acknowledged</dt>
+                <dd className="font-medium">{po.vendorAcknowledgedAt ? formatDateTime(po.vendorAcknowledgedAt) : "Not yet"}</dd>
+              </div>
+              <div>
+                <dt className="text-ink-soft">Vendor’s delivery date</dt>
+                <dd className="flex flex-wrap items-center gap-2 font-medium">
+                  {po.vendorExpectedDate ? formatDate(po.vendorExpectedDate) : "—"}
+                  {po.status === "ordered" && po.vendorExpectedDate && po.vendorExpectedDate !== po.expectedDate && (
+                    <ActionButton action={acceptVendorDate} fields={{ id }} className="h-7">
+                      Use as expected date
+                    </ActionButton>
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-ink-soft">Vendor note</dt>
+                <dd className="whitespace-pre-line">{po.vendorNotes ?? "—"}</dd>
+              </div>
+            </dl>
+            {shipments.length > 0 && (
+              <ul className="mt-4 divide-y divide-line/70 border-t border-line text-sm">
+                {shipments.map((sh) => (
+                  <li key={sh.id} className="py-2">
+                    <span className="font-medium">Shipped {formatDate(sh.shippedOn)}</span>
+                    {sh.carrier && <span> via {sh.carrier}</span>}
+                    {sh.trackingNo && <span className="font-mono text-xs"> · {sh.trackingNo}</span>}
+                    {sh.note && <p className="text-ink-soft">{sh.note}</p>}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {events.length > 0 && (
+              <ul className="mt-4 space-y-1 border-t border-line pt-3 text-xs text-ink-soft">
+                {events.map((ev) => (
+                  <li key={ev.id}>
+                    <span className="text-ink-mute">{formatDateTime(ev.createdAt)}</span> — {ev.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
         {(sp.received || po.status === "received") && (
           <p className="mb-5 rounded-xl bg-mint/60 px-4 py-2.5 text-sm">
             {sp.received ? "Received — stock was updated in " : "Received into "}
