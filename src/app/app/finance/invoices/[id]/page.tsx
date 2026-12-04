@@ -7,6 +7,9 @@ import { Card, PageHeader, StatusBadge, Td, Th } from "@/components/app/ui";
 import { db, schema } from "@/db";
 import { invoiceDisplayStatus, lineTaxOption, taxSummary } from "@/lib/finance-utils";
 import { addDaysYmd, daysBetween, formatDate, formatDateTime, formatMoney, todayYmd } from "@/lib/format";
+import { irpForInvoice, pintForInvoice } from "@/lib/einvoice-data";
+import { formatRate } from "@/lib/fx";
+import { qrSvgOrNull } from "@/lib/qr";
 import { amountInWords, fromMinor } from "@/lib/money";
 import { paymentLinkMessage, whatsappNumber, whatsappUrl } from "@/lib/razorpay";
 import { hasFeature, packFor, requireWorkspace } from "@/lib/tenancy";
@@ -17,6 +20,7 @@ import { CopyLinkButton } from "./copy-link-button";
 import { cancelPaymentLinkAction, createPaymentLinkAction, emailPaymentLinkAction } from "./payment-link-actions";
 import { ConfirmAction } from "../../_components/confirm-action";
 import { CreditNoteForm } from "../../_components/credit-note-form";
+import { EinvoiceCard } from "../../_components/einvoice-card";
 import { PrintButton } from "../../_components/print-button";
 import { TaxBreakdown } from "../../_components/tax-breakdown";
 import { FINANCE_TABS } from "../../tabs";
@@ -70,7 +74,22 @@ export default async function InvoicePage({ params }: PageProps<"/app/finance/in
       ? await db.select({ phone: schema.companies.phone }).from(schema.companies).where(and(eq(schema.companies.id, inv.companyId), eq(schema.companies.orgId, orgId))).limit(1)
       : [];
 
-  const cur = ws.org.currency;
+  // Amounts on the document are in its own currency; the ledger holds the base-currency equivalent.
+  const baseCur = ws.org.currency;
+  const cur = inv.currency ?? baseCur;
+  const foreign = !!inv.currency;
+  const baseTotal = inv.baseTotal ?? inv.total;
+  const [lastRateRow] = foreign
+    ? await db
+        .select({ rate: schema.fxRates.rate })
+        .from(schema.fxRates)
+        .where(and(eq(schema.fxRates.orgId, orgId), eq(schema.fxRates.currency, inv.currency!)))
+        .orderBy(desc(schema.fxRates.id))
+        .limit(1)
+    : [];
+  const suggestedRate = lastRateRow?.rate ?? inv.exchangeRate;
+  const einv = inv.status === "draft" || inv.status === "void" ? null : ws.org.country === "AE" ? await pintForInvoice(ws.org, inv.id) : await irpForInvoice(ws.org, inv.id);
+  const irnQr = inv.irnSignedQr ? qrSvgOrNull(inv.irnSignedQr) : null;
   const today = todayYmd();
   const balance = inv.total - inv.amountPaid - inv.amountCredited;
   const creditBalance = -balance;
@@ -177,6 +196,20 @@ export default async function InvoicePage({ params }: PageProps<"/app/finance/in
                 <dt className="text-ink-soft">Place of supply</dt>
                 <dd>{inv.placeOfSupply ?? ws.org.state ?? "—"}</dd>
               </div>
+              {foreign && (
+                <div className="flex justify-between gap-8">
+                  <dt className="text-ink-soft">Currency</dt>
+                  <dd>
+                    {cur} · 1 {cur} = {formatRate(inv.exchangeRate)} {baseCur}
+                  </dd>
+                </div>
+              )}
+              {inv.irn && (
+                <div className="flex justify-between gap-8">
+                  <dt className="text-ink-soft">IRN</dt>
+                  <dd className="max-w-[16rem] font-mono text-[10px] break-all">{inv.irn}</dd>
+                </div>
+              )}
             </dl>
           </header>
 
@@ -285,6 +318,22 @@ export default async function InvoicePage({ params }: PageProps<"/app/finance/in
                   <dt>{balance < 0 ? "Customer credit" : "Balance due"}</dt>
                   <dd className="tabular-nums">{inv.status === "void" ? "—" : formatMoney(Math.abs(balance), cur)}</dd>
                 </div>
+                {foreign && (
+                  <>
+                    <div className="flex justify-between border-t border-line pt-1.5 text-xs text-ink-soft">
+                      <dt>
+                        Total in {baseCur} @ {formatRate(inv.exchangeRate)}
+                      </dt>
+                      <dd className="tabular-nums">{formatMoney(baseTotal, baseCur)}</dd>
+                    </div>
+                    <div className="flex justify-between text-xs text-ink-soft">
+                      <dt>
+                        {pack.tax.name} in {baseCur}
+                      </dt>
+                      <dd className="tabular-nums">{formatMoney(inv.baseTaxTotal ?? inv.taxTotal, baseCur)}</dd>
+                    </div>
+                  </>
+                )}
               </dl>
             </div>
           </div>
@@ -294,6 +343,20 @@ export default async function InvoicePage({ params }: PageProps<"/app/finance/in
               <p className="font-medium text-ink">Notes</p>
               <p className="whitespace-pre-line">{inv.notes}</p>
             </footer>
+          )}
+
+          {inv.irn && (
+            <section className="mt-6 flex items-start gap-4 border-t border-line pt-4">
+              {irnQr && <div className="size-32 shrink-0" dangerouslySetInnerHTML={{ __html: irnQr }} />}
+              <dl className="min-w-0 text-xs text-ink-soft">
+                <dt className="font-mono text-[10px] tracking-widest text-ink-mute uppercase">Invoice reference number (IRN)</dt>
+                <dd className="font-mono break-all text-ink">{inv.irn}</dd>
+                <dt className="mt-2 font-mono text-[10px] tracking-widest text-ink-mute uppercase">Acknowledgement</dt>
+                <dd>
+                  No. {inv.irnAckNo} · {inv.irnAckDate}
+                </dd>
+              </dl>
+            </section>
           )}
         </article>
 
@@ -353,7 +416,15 @@ export default async function InvoicePage({ params }: PageProps<"/app/finance/in
               <ActionForm action={recordPaymentAction} className="space-y-3">
                 <input type="hidden" name="invoiceId" value={inv.id} />
                 <Input label="Date" name="date" type="date" defaultValue={today} required />
-                <Input label={`Amount (max ${formatMoney(balance, cur)})`} name="amount" inputMode="decimal" defaultValue={fromMinor(balance)} required />
+                <Input label={`Amount (max ${formatMoney(balance, cur)})`} name="amount" inputMode="decimal" defaultValue={fromMinor(balance, cur)} required />
+                {foreign && (
+                  <>
+                    <Input label={`Exchange rate on payment date: 1 ${cur} = ? ${baseCur}`} name="rate" inputMode="decimal" defaultValue={formatRate(suggestedRate)} required />
+                    <p className="text-xs text-ink-mute">
+                      Booked at {formatRate(inv.exchangeRate)}. The difference to the rate you enter is posted as realized FX gain or loss when the payment is recorded.
+                    </p>
+                  </>
+                )}
                 <Select label="Method" name="method" options={schema.PAYMENT_METHODS} defaultValue="bank_transfer" />
                 <Input label="Reference" name="reference" placeholder="UTR / cheque no." />
                 <SubmitButton className="w-full">Record payment</SubmitButton>
@@ -367,7 +438,8 @@ export default async function InvoicePage({ params }: PageProps<"/app/finance/in
                 <input type="hidden" name="invoiceId" value={inv.id} />
                 <p className="text-sm text-ink-soft">The customer has {formatMoney(creditBalance, cur)} in credit on this invoice. A refund is paid from the bank account.</p>
                 <Input label="Date" name="date" type="date" defaultValue={today} required />
-                <Input label={`Amount (max ${formatMoney(creditBalance, cur)})`} name="amount" inputMode="decimal" defaultValue={fromMinor(creditBalance)} required />
+                <Input label={`Amount (max ${formatMoney(creditBalance, cur)})`} name="amount" inputMode="decimal" defaultValue={fromMinor(creditBalance, cur)} required />
+                {foreign && <Input label={`Exchange rate on refund date: 1 ${cur} = ? ${baseCur}`} name="rate" inputMode="decimal" defaultValue={formatRate(suggestedRate)} required />}
                 <SubmitButton className="w-full">Record refund</SubmitButton>
               </ActionForm>
             </Card>
@@ -413,6 +485,12 @@ export default async function InvoicePage({ params }: PageProps<"/app/finance/in
                         {formatDate(p.date)} · {p.method.replace("_", " ")}
                         {p.reference ? ` · ${p.reference}` : ""}
                       </p>
+                      {foreign && p.exchangeRate != null && (
+                        <p className="text-xs text-ink-mute">
+                          @ {formatRate(p.exchangeRate)} → {formatMoney(Math.abs(p.baseAmount ?? p.amount), baseCur)}
+                          {p.fxDiff ? ` · FX ${p.fxDiff > 0 ? "gain" : "loss"} ${formatMoney(Math.abs(p.fxDiff), baseCur)}` : ""}
+                        </p>
+                      )}
                     </div>
                     {p.amount > 0 && (
                       <ConfirmAction action={deletePaymentAction} fields={{ paymentId: p.id }} confirm="Delete this payment? The ledger entry will be reversed." className="h-7 px-3 text-xs">
@@ -424,6 +502,22 @@ export default async function InvoicePage({ params }: PageProps<"/app/finance/in
               </ul>
             )}
           </Card>
+
+          {einv && (
+            <EinvoiceCard
+              invoiceId={inv.id}
+              country={ws.org.country}
+              status={inv.status}
+              errors={einv.result.errors}
+              warnings={einv.result.warnings}
+              irn={inv.irn}
+              ackNo={inv.irnAckNo}
+              ackDate={inv.irnAckDate}
+              hasQr={!!inv.irnSignedQr}
+              uuid={inv.einvoiceUuid}
+              aspRef={inv.einvoiceRef}
+            />
+          )}
 
           {schedule ? (
             <Card title="Recurring" actions={<Link href="/app/finance/recurring" className="text-sm text-ink-soft hover:text-ink">Manage</Link>}>

@@ -33,7 +33,7 @@ export default function AppLayout({ children }: LayoutProps<"/app">) {
           <BillingBanner />
         </Suspense>
         </div>
-        <main className="mx-auto max-w-[1200px] px-5 py-8 md:px-8 md:py-10 print:max-w-none print:p-0">
+        <main className="mx-auto max-w-[1200px] px-5 py-6 pb-[max(2rem,env(safe-area-inset-bottom))] pl-[max(1.25rem,env(safe-area-inset-left))] pr-[max(1.25rem,env(safe-area-inset-right))] md:px-8 md:py-10 print:max-w-none print:p-0">
           <Suspense fallback={<PageSkeleton />}>{children}</Suspense>
         </main>
       </div>

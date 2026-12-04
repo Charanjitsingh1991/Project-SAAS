@@ -1,9 +1,10 @@
 import "server-only";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { db, schema } from "@/db";
 import type { Ctx } from "@/lib/activity";
 import { packOf, taxOption } from "@/lib/countries";
 import { addDaysYmd, todayYmd } from "@/lib/format";
+import { postRevaluation } from "@/lib/fx-data";
 import { toMinor } from "@/lib/money";
 import { createDraftInvoice, createExpense, payBill, recordPayment, sendInvoice, voidInvoice, type InvoiceLineInput } from "@/lib/posting";
 
@@ -175,5 +176,104 @@ export async function seedFinance(ctx: Ctx): Promise<void> {
       const payDate = addDaysYmd(date, e.payAfter);
       await payBill(ctx, id, payDate > today ? today : payDate, e.method ?? "bank_transfer");
     }
+  }
+
+  await seedForeignCurrency();
+
+  /** Foreign-currency invoices, bills and payments with realized FX gains/losses, plus one period-end revaluation. */
+  async function seedForeignCurrency() {
+    const base = org?.currency ?? pack.currency;
+    const capped = (d: string) => (d > today ? today : d);
+    type FPay = { after: number; amount: number; rate: number; method?: Method; ref?: string };
+    type FInv = { ago: number; terms: number; cust: number; currency: string; rate: number; lines: { description: string; quantity: number; price: number; code?: string }[]; pays?: FPay[] };
+    const taxFor = (code?: string) => (isIN ? { taxRate: 0 } : code === "SR" ? { taxRate: 5, taxCode: "SR" } : { taxRate: 0, taxCode: "ZR" });
+
+    const invoices: FInv[] = isIN
+      ? [
+          { ago: 75, terms: 30, cust: 1, currency: "USD", rate: 83.4, lines: [{ description: "Platform licence — annual (export)", quantity: 1, price: 6500 }, { description: "Implementation support", quantity: 20, price: 75 }], pays: [{ after: 20, amount: 3000, rate: 84.2, ref: "SWIFT-US-3391" }, { after: 48, amount: -1, rate: 82.9, ref: "SWIFT-US-3517" }] },
+          { ago: 40, terms: 30, cust: 2, currency: "EUR", rate: 90.1, lines: [{ description: "Consulting retainer — Q4", quantity: 1, price: 2500 }], pays: [{ after: 15, amount: 1000, rate: 91.0, ref: "SEPA-EU-7710" }] },
+          { ago: 12, terms: 30, cust: 3, currency: "GBP", rate: 106.0, lines: [{ description: "Managed services — November", quantity: 1, price: 1800 }] },
+        ]
+      : [
+          { ago: 70, terms: 30, cust: 1, currency: "EUR", rate: 3.96, lines: [{ description: "Fit-out supervision services", quantity: 1, price: 4000, code: "SR" }], pays: [{ after: 25, amount: -1, rate: 4.02, ref: "SEPA-DE-2208" }] },
+          { ago: 35, terms: 30, cust: 2, currency: "GBP", rate: 4.62, lines: [{ description: "Software integration — export of services", quantity: 1, price: 2500 }], pays: [{ after: 14, amount: 1000, rate: 4.55, ref: "FPS-UK-9013" }] },
+          { ago: 22, terms: 30, cust: 3, currency: "INR", rate: 0.0442, lines: [{ description: "Offshore development team (export)", quantity: 1, price: 150000 }] },
+          { ago: 18, terms: 15, cust: 4, currency: "SAR", rate: 0.9793, lines: [{ description: "Regional marketing campaign", quantity: 1, price: 12000, code: "SR" }], pays: [{ after: 10, amount: -1, rate: 0.9793, ref: "SARIE-5521" }] },
+        ];
+
+    for (const f of invoices) {
+      const c = customer(f.cust);
+      const issueDate = ago(f.ago);
+      const lines: InvoiceLineInput[] = f.lines.map((l) => ({ description: l.description, quantity: l.quantity, unitPrice: toMinor(l.price, f.currency), ...taxFor(l.code) }));
+      const inv = await createDraftInvoice(
+        ctx,
+        {
+          companyId: c.id,
+          customerName: c.name,
+          billingAddress: c.address,
+          customerGstin: c.gstin,
+          placeOfSupply: supplyRegion(c.state ?? org?.state ?? null),
+          issueDate,
+          dueDate: addDaysYmd(issueDate, f.terms),
+          notes: `Invoiced in ${f.currency}. Settled in ${base} at the rate on the payment date.`,
+          currency: f.currency,
+          exchangeRate: f.rate,
+        },
+        lines,
+      );
+      if (await sendInvoice(ctx, inv.id)) continue;
+      let remaining = (await db.select({ total: schema.invoices.total }).from(schema.invoices).where(eq(schema.invoices.id, inv.id)).limit(1))[0].total;
+      for (const p of f.pays ?? []) {
+        const amount = p.amount < 0 ? remaining : toMinor(p.amount, f.currency);
+        const err = await recordPayment(ctx, inv.id, { date: capped(addDaysYmd(issueDate, p.after)), amount, method: "bank_transfer", reference: p.ref ?? null, rate: p.rate });
+        if (!err) remaining -= amount;
+      }
+    }
+
+    type FBill = { ago: number; desc: string; currency: string; rate: number; amount: number; gst: number; cat: string; due: number; payAfter?: number; payRate?: number; vendor: number };
+    const bills: FBill[] = isIN
+      ? [
+          { ago: 30, desc: "Cloud infrastructure — AWS (USD)", currency: "USD", rate: 83.6, amount: 1200, gst: 0, cat: "software", due: 15, vendor: 1 },
+          { ago: 55, desc: "Design agency — Berlin (EUR)", currency: "EUR", rate: 90.0, amount: 900, gst: 0, cat: "professional_fees", due: -25, payAfter: 32, payRate: 91.2, vendor: 0 },
+          { ago: 20, desc: "SaaS tools — card payment (USD)", currency: "USD", rate: 83.5, amount: 300, gst: 0, cat: "software", due: 0, vendor: 2 },
+        ]
+      : [
+          { ago: 45, desc: "Equipment import — Osaka (JPY)", currency: "JPY", rate: 0.0252, amount: 450000, gst: 5, cat: "supplies", due: 20, vendor: 0 },
+          { ago: 60, desc: "Cloud hosting — AWS (USD)", currency: "USD", rate: 3.6725, amount: 2000, gst: 0, cat: "software", due: -30, payAfter: 28, payRate: 3.6725, vendor: 1 },
+          { ago: 25, desc: "Conference sponsorship — Berlin (EUR)", currency: "EUR", rate: 3.97, amount: 1500, gst: 0, cat: "marketing", due: 10, vendor: 2 },
+          { ago: 14, desc: "Trade show booth — card payment (GBP)", currency: "GBP", rate: 4.6, amount: 800, gst: 0, cat: "marketing", due: 0, vendor: 0 },
+        ];
+    for (const b of bills) {
+      const unpaid = b.due !== 0;
+      const date = ago(b.ago);
+      const amount = toMinor(b.amount, b.currency);
+      const id = await createExpense(ctx, {
+        date,
+        vendorId: vendor(b.vendor),
+        description: b.desc,
+        category: b.cat,
+        amount,
+        taxAmount: Math.round((amount * b.gst) / 100),
+        status: unpaid ? "unpaid" : "paid",
+        dueDate: unpaid ? addDaysYmd(today, b.due) : null,
+        paymentMethod: unpaid ? null : "card",
+        sourceType: "manual",
+        currency: b.currency,
+        exchangeRate: b.rate,
+      });
+      if (unpaid && b.payAfter !== undefined) await payBill(ctx, id, capped(addDaysYmd(date, b.payAfter)), "bank_transfer", b.payRate ?? b.rate);
+    }
+
+    // Default currencies for the first foreign customers/vendors.
+    const prefer = isIN ? ["USD", "EUR", "GBP"] : ["EUR", "GBP", "INR"];
+    for (const [i, cur] of prefer.entries()) {
+      const c = customer(i + 1);
+      if (c.id) await db.update(schema.companies).set({ defaultCurrency: cur }).where(and(eq(schema.companies.id, c.id), eq(schema.companies.orgId, ctx.orgId)));
+    }
+    if (vendors[2]) await db.update(schema.vendors).set({ defaultCurrency: isIN ? "USD" : "EUR" }).where(and(eq(schema.vendors.id, vendors[2].id), eq(schema.vendors.orgId, ctx.orgId)));
+
+    // Period-end revaluation of what is still open, at closing rates that moved since booking.
+    const closing: Record<string, number> = isIN ? { USD: 84.1, EUR: 91.4, GBP: 106.8 } : { EUR: 4.01, GBP: 4.66, INR: 0.0439, JPY: 0.0249 };
+    await postRevaluation(ctx, base, ago(8), closing);
   }
 }

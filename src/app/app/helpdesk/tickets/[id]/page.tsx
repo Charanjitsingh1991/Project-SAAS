@@ -10,10 +10,12 @@ import { PRIORITIES, TICKET_STATUSES } from "@/db/schema";
 import { formatDateTime, timeAgo } from "@/lib/format";
 import { HELPDESK_CATEGORIES, slaLabel, slaState, ticketSla, wallClock } from "@/lib/helpdesk";
 import { getMembers } from "@/lib/helpdesk-data";
+import { inboundAddress, whatsappWindow } from "@/lib/helpdesk-inbound";
 import { requireWorkspace } from "@/lib/tenancy";
 import { appOrigin } from "@/lib/url";
 import { cn } from "@/lib/utils";
 import { updateTicketAction } from "../../actions";
+import { CHANNEL_LABEL, ChannelIcon } from "../../channel-icon";
 import { AutoSelect, ReplyComposer } from "../../parts";
 
 export const metadata: Metadata = { title: "Ticket" };
@@ -40,6 +42,7 @@ export default async function TicketPage({ params }: PageProps<"/app/helpdesk/ti
   const sla = ticketSla(t, wallClock());
   const resp = t.firstResponseDueAt ? { due: t.firstResponseDueAt, done: t.firstRespondedAt } : null;
   const portalUrl = `${origin}/support/${ws.org.slug}/ticket/${t.publicToken}`;
+  const wa = t.channel === "whatsapp" ? await whatsappWindow(orgId, t.id) : null;
 
   return (
     <>
@@ -54,7 +57,7 @@ export default async function TicketPage({ params }: PageProps<"/app/helpdesk/ti
           <StatusBadge value={t.priority} />
           {sla && <StatusBadge value={sla.state === "met" ? "on_track" : sla.state} />}
           <span className="text-sm text-ink-soft">
-            via {t.channel} · opened {timeAgo(t.createdAt)}
+            <ChannelIcon channel={t.channel} className="mr-1 inline align-text-bottom" />via {CHANNEL_LABEL[t.channel]} · opened {timeAgo(t.createdAt)}
           </span>
         </div>
       </div>
@@ -86,11 +89,29 @@ export default async function TicketPage({ params }: PageProps<"/app/helpdesk/ti
                       <span>{formatDateTime(m.createdAt)}</span>
                     </div>
                     <p className="text-sm break-words whitespace-pre-wrap">{m.body}</p>
+                    {!requester && !m.internal && m.deliveryStatus && (
+                      <p className={cn("mt-1.5 text-[11px]", m.deliveryStatus === "failed" ? "font-medium text-signal" : "text-ink-mute")}>
+                        {m.deliveryStatus === "failed" ? `Not delivered${m.deliveryError ? `: ${m.deliveryError}` : ""}` : `${t.channel === "email" ? "Emailed" : "Sent"} · ${m.deliveryStatus}`}
+                      </p>
+                    )}
                   </div>
                 </div>
               );
             })}
           </div>
+          {wa && (
+            <p className={cn("rounded-xl px-4 py-2.5 text-sm", wa.open ? "bg-mint/60" : "bg-butter/60")}>
+              {wa.open && wa.closesAt
+                ? `WhatsApp reply window open until ${formatDateTime(wa.closesAt)}. Free-form replies are only allowed within 24 hours of the customer's last message.`
+                : "The 24-hour WhatsApp window has closed. You can add internal notes, but a public reply can only be sent after the customer messages again."}
+            </p>
+          )}
+          {t.channel === "email" && (
+            <p className="rounded-xl bg-paper/60 px-4 py-2.5 text-sm text-ink-soft">
+              Public replies are emailed to {t.requesterEmail} with [#{t.number}] in the subject{inboundAddress(ws.org.slug) ? ` and replies go to ${inboundAddress(ws.org.slug)}` : ""}.
+            </p>
+          )}
+          {t.channel === "chat" && <p className="rounded-xl bg-paper/60 px-4 py-2.5 text-sm text-ink-soft">The customer sees public replies in the chat window on your website, usually within a few seconds.</p>}
           <ReplyComposer ticketId={t.id} canned={canned.map((c) => ({ id: c.id, title: c.title, body: c.body }))} />
         </div>
 
@@ -128,9 +149,12 @@ export default async function TicketPage({ params }: PageProps<"/app/helpdesk/ti
 
           <Card title="Requester">
             <p className="font-medium">{t.requesterName}</p>
-            <a href={`mailto:${t.requesterEmail}`} className="text-sm text-ink-soft hover:underline">
-              {t.requesterEmail}
-            </a>
+            {t.requesterEmail && (
+              <a href={`mailto:${t.requesterEmail}`} className="block text-sm text-ink-soft hover:underline">
+                {t.requesterEmail}
+              </a>
+            )}
+            {t.requesterPhone && <p className="text-sm text-ink-soft">{t.requesterPhone}</p>}
             <div className="mt-3 space-y-1 text-sm">
               {contact[0] ? (
                 <p>

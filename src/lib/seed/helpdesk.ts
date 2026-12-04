@@ -148,5 +148,131 @@ export async function seedHelpdesk(ctx: Ctx): Promise<void> {
       .where(eq(schema.tickets.id, t.id));
   }
 
+  await seedOmnichannel(ctx, packOf(org ?? {}).code, agents);
+
   await logActivity(ctx, { module: "helpdesk", entityType: "workspace", action: "seeded", summary: `Loaded ${TICKETS.length} sample tickets and ${ARTICLES.length} help articles` });
+}
+
+type ChannelMsg = { from: "customer" | "agent" | "note"; afterMin: number; text: string; status?: string };
+
+/** Email, WhatsApp and live-chat conversations, the chat/email switches and a scheduled report for the demo owner. */
+async function seedOmnichannel(ctx: Ctx, code: CountryCode, agents: number[]) {
+  const orgId = ctx.orgId;
+  const nowMs = Date.now();
+  const agent = agents[0] ?? ctx.userId;
+  const phone = code === "AE" ? "+971501234567" : "+919820011223";
+
+  const threads: {
+    channel: Channel;
+    ago: number;
+    subject: string;
+    name: string;
+    email: string;
+    phone?: string;
+    status: Status;
+    priority: Priority;
+    category: string;
+    msgs: ChannelMsg[];
+  }[] = [
+    {
+      channel: "email",
+      ago: 26 * H,
+      subject: "Invoice copy for last month",
+      name: "Meera Kapoor",
+      email: "meera.kapoor@orchard-retail.example",
+      status: "pending",
+      priority: "medium",
+      category: "Billing",
+      msgs: [
+        { from: "customer", afterMin: 0, text: "Hello,\n\nCould you resend last month's invoice? Our accounts team can't find the PDF." },
+        { from: "agent", afterMin: 38, text: "Hi Meera,\n\nI've re-sent the PDF to your billing address. Could you confirm the PO number you'd like on it?", status: "sent" },
+        { from: "customer", afterMin: 160, text: "Thanks! The PO number is PO-88213. Please add it and resend." },
+        { from: "note", afterMin: 175, text: "Waiting on finance to reissue with the PO number." },
+      ],
+    },
+    {
+      channel: "whatsapp",
+      ago: 5 * H,
+      subject: "WhatsApp: Where is my order?",
+      name: code === "AE" ? "Omar Khalid" : "Priya Nair",
+      email: "",
+      phone,
+      status: "open",
+      priority: "high",
+      category: "Orders",
+      msgs: [
+        { from: "customer", afterMin: 0, text: "Hi, my order was supposed to arrive yesterday. Where is my order?" },
+        { from: "agent", afterMin: 12, text: "Hello! Sorry for the wait. I'm checking the courier status for you now.", status: "read" },
+        { from: "agent", afterMin: 20, text: "It's out for delivery today and should reach you by 6 pm.", status: "delivered" },
+        { from: "customer", afterMin: 95, text: "Great, thank you. Can you share the tracking link too?" },
+      ],
+    },
+    {
+      channel: "chat",
+      ago: 2 * H,
+      subject: "Chat with Sam Rivera",
+      name: "Sam Rivera",
+      email: "sam.rivera@example.com",
+      status: "open",
+      priority: "medium",
+      category: "Getting started",
+      msgs: [
+        { from: "customer", afterMin: 0, text: "Hi! Do you offer a free trial before I commit?" },
+        { from: "agent", afterMin: 3, text: "Hi Sam, yes: every workspace gets a 14-day trial with all modules unlocked." },
+        { from: "customer", afterMin: 6, text: "Perfect. Can I import my contacts from a spreadsheet?" },
+      ],
+    },
+  ];
+
+  for (const [i, t] of threads.entries()) {
+    const createdAt = new Date(nowMs - t.ago);
+    const first = t.msgs[0];
+    const tk = await createTicket(
+      orgId,
+      {
+        subject: t.subject,
+        description: first.text,
+        requesterName: t.name,
+        requesterEmail: t.email,
+        requesterPhone: t.phone ?? null,
+        channel: t.channel,
+        category: t.category,
+        priority: t.priority,
+        assigneeId: agent,
+        channelRef: t.channel === "whatsapp" ? (t.phone ?? null) : t.channel === "email" ? `seed-${i}@mail.example` : null,
+        externalId: t.channel === "email" ? `email:seed-${i}@mail.example` : t.channel === "whatsapp" ? `wa:seed-${i}-0` : null,
+      },
+      { userId: null, createdAt, actor: t.name },
+    );
+    const rows = t.msgs.slice(1).map((m, j) => ({
+      orgId,
+      ticketId: tk.id,
+      authorType: m.from === "customer" ? ("requester" as const) : ("agent" as const),
+      authorId: m.from === "customer" ? null : agent,
+      body: m.text,
+      internal: m.from === "note",
+      externalId: m.from === "agent" && t.channel === "whatsapp" ? `wa:seed-${i}-${j + 1}` : null,
+      deliveryStatus: m.status ?? null,
+      createdAt: new Date(createdAt.getTime() + m.afterMin * M),
+    }));
+    if (rows.length) await db.insert(schema.ticketMessages).values(rows);
+    const firstReply = t.msgs.find((m) => m.from === "agent");
+    const lastAt = new Date(createdAt.getTime() + t.msgs[t.msgs.length - 1].afterMin * M);
+    await db
+      .update(schema.tickets)
+      .set({ status: t.status, firstRespondedAt: firstReply ? new Date(createdAt.getTime() + firstReply.afterMin * M) : null, updatedAt: lastAt })
+      .where(eq(schema.tickets.id, tk.id));
+  }
+
+  await db
+    .insert(schema.helpdeskChannels)
+    .values({ orgId, emailEnabled: true, chatEnabled: true, chatGreeting: "Hi! Ask us anything. We usually reply within a few minutes." })
+    .onConflictDoNothing();
+
+  if (ctx.userId) {
+    await db
+      .insert(schema.reportSubscriptions)
+      .values({ orgId, userId: ctx.userId, frequency: "weekly", weekday: 1, dayOfMonth: 1, modules: JSON.stringify(["crm", "finance", "helpdesk", "hrm", "projects"]), active: true })
+      .onConflictDoNothing();
+  }
 }

@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Input, Select } from "@/components/app/forms";
 import { Card, PageHeader } from "@/components/app/ui";
 import { addDaysYmd, todayYmd } from "@/lib/format";
+import { lastRates } from "@/lib/fx-data";
 import { requireWorkspace } from "@/lib/tenancy";
 import { saveInvoice } from "../../actions";
 import { InvoiceForm } from "../../_components/invoice-form";
@@ -17,7 +18,7 @@ const nextMonth = (ymd: string) => {
 
 export default async function NewRecurringPage() {
   const ws = await requireWorkspace({ module: "finance", feature: "recurringInvoices" });
-  const { customers, products } = await invoiceFormOptions(ws.org.id);
+  const [{ customers, products }, rates] = await Promise.all([invoiceFormOptions(ws.org.id), lastRates(ws.org.id)]);
   const today = todayYmd();
 
   return (
@@ -33,6 +34,7 @@ export default async function NewRecurringPage() {
         products={products}
         currency={ws.org.currency}
         country={ws.org.country}
+        lastRates={rates}
         cancelHref="/app/finance/recurring"
         submitLabel="Save invoice & schedule"
         values={{

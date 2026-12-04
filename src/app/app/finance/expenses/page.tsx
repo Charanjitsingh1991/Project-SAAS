@@ -5,10 +5,13 @@ import { Badge, Card, EmptyState, PageHeader, Stat, StatusBadge, Table, Td, Th }
 import { db, schema } from "@/db";
 import { EXPENSE_CATEGORIES, EXPENSE_CATEGORY_LABEL } from "@/lib/accounting";
 import { daysBetween, formatDate, formatMoney, formatMoneyCompact, todayYmd } from "@/lib/format";
+import { formatRate } from "@/lib/fx";
+import { lastRates } from "@/lib/fx-data";
 import { packFor, requireWorkspace } from "@/lib/tenancy";
 import { cn } from "@/lib/utils";
 import { createExpenseAction, deleteExpenseAction, payBillAction } from "../actions";
 import { ConfirmAction } from "../_components/confirm-action";
+import { ExpenseVendorCurrency } from "../_components/expense-currency";
 import { FINANCE_TABS } from "../tabs";
 
 export const metadata: Metadata = { title: "Expenses" };
@@ -26,24 +29,27 @@ export default async function ExpensesPage({ searchParams }: PageProps<"/app/fin
   const status = sp.status === "paid" || sp.status === "unpaid" ? sp.status : "";
   const month = typeof sp.month === "string" && /^\d{4}-\d{2}$/.test(sp.month) ? sp.month : "";
 
-  const [all, vendors] = await Promise.all([
+  const [all, vendors, rates] = await Promise.all([
     db
       .select({ e: schema.expenses, vendor: schema.vendors.name })
       .from(schema.expenses)
       .leftJoin(schema.vendors, eq(schema.expenses.vendorId, schema.vendors.id))
       .where(and(eq(schema.expenses.orgId, ws.org.id)))
       .orderBy(desc(schema.expenses.date), desc(schema.expenses.id)),
-    db.select({ id: schema.vendors.id, name: schema.vendors.name }).from(schema.vendors).where(eq(schema.vendors.orgId, ws.org.id)).orderBy(schema.vendors.name),
+    db.select({ id: schema.vendors.id, name: schema.vendors.name, defaultCurrency: schema.vendors.defaultCurrency }).from(schema.vendors).where(eq(schema.vendors.orgId, ws.org.id)).orderBy(schema.vendors.name),
+    lastRates(ws.org.id),
   ]);
 
   const rows = all.filter(({ e }) => (!category || e.category === category) && (!status || e.status === status) && (!month || e.date.startsWith(month)));
   const monthStart = `${today.slice(0, 7)}-01`;
-  const sum = (list: typeof rows) => list.reduce((s, r) => s + r.e.total, 0);
+  // Totals and the category chart are in the workspace currency; foreign bills at their booked rate.
+  const baseOf = (e: (typeof all)[number]["e"]) => e.baseTotal ?? e.total;
+  const sum = (list: typeof rows) => list.reduce((s, r) => s + baseOf(r.e), 0);
   const unpaid = all.filter(({ e }) => e.status === "unpaid");
   const overdueBills = unpaid.filter(({ e }) => e.dueDate && e.dueDate < today);
 
   const byCat = new Map<string, number>();
-  for (const { e } of rows) byCat.set(e.category, (byCat.get(e.category) ?? 0) + e.total);
+  for (const { e } of rows) byCat.set(e.category, (byCat.get(e.category) ?? 0) + baseOf(e));
   const cats = [...byCat.entries()].sort((a, b) => b[1] - a[1]);
   const max = cats[0]?.[1] ?? 0;
 
@@ -137,9 +143,17 @@ export default async function ExpensesPage({ searchParams }: PageProps<"/app/fin
                         <Td>
                           <Badge tone={SOURCE_TONE[e.sourceType]}>{SOURCE_LABEL[e.sourceType]}</Badge>
                         </Td>
-                        <Td className="text-right tabular-nums">{formatMoney(e.amount, cur)}</Td>
-                        <Td className="text-right tabular-nums">{e.taxAmount ? formatMoney(e.taxAmount, cur) : "—"}</Td>
-                        <Td className="text-right font-medium tabular-nums">{formatMoney(e.total, cur)}</Td>
+                        <Td className="text-right tabular-nums">{formatMoney(e.amount, e.currency ?? cur)}</Td>
+                        <Td className="text-right tabular-nums">{e.taxAmount ? formatMoney(e.taxAmount, e.currency ?? cur) : "—"}</Td>
+                        <Td className="text-right font-medium tabular-nums">
+                          {formatMoney(e.total, e.currency ?? cur)}
+                          {e.currency && (
+                            <span className="block text-[11px] font-normal text-ink-mute">
+                              {formatMoney(baseOf(e), cur)} @ {formatRate(e.exchangeRate)}
+                              {e.fxDiff ? ` · FX ${e.fxDiff > 0 ? "gain" : "loss"} ${formatMoney(Math.abs(e.fxDiff), cur)}` : ""}
+                            </span>
+                          )}
+                        </Td>
                         <Td>
                           <StatusBadge value={e.status} />
                           {e.status === "unpaid" && e.dueDate && (
@@ -155,6 +169,16 @@ export default async function ExpensesPage({ searchParams }: PageProps<"/app/fin
                               <ActionForm action={payBillAction} className="flex items-center gap-1.5">
                                 <input type="hidden" name="expenseId" value={e.id} />
                                 <input type="date" name="date" defaultValue={today} aria-label="Payment date" className="h-8 w-32 rounded-lg border border-line bg-paper/60 px-2 text-xs" />
+                                {e.currency && (
+                                  <input
+                                    name="rate"
+                                    inputMode="decimal"
+                                    aria-label={`Exchange rate: 1 ${e.currency} in ${cur}`}
+                                    title={`1 ${e.currency} = ? ${cur} on the payment date`}
+                                    defaultValue={formatRate(rates[e.currency]?.rate ?? e.exchangeRate)}
+                                    className="h-8 w-20 rounded-lg border border-line bg-paper/60 px-2 text-xs"
+                                  />
+                                )}
                                 <select name="method" defaultValue="bank_transfer" aria-label="Method" className="h-8 rounded-lg border border-line bg-paper/60 px-1 text-xs">
                                   {schema.PAYMENT_METHODS.map((m) => (
                                     <option key={m} value={m}>
@@ -184,7 +208,7 @@ export default async function ExpensesPage({ searchParams }: PageProps<"/app/fin
         <Card title="Add expense" className="h-fit">
           <ActionForm action={createExpenseAction} className="space-y-3">
             <Input label="Date" name="date" type="date" defaultValue={today} required />
-            <Select label="Vendor" name="vendorId" placeholder="— None —" options={vendors.map((v) => ({ value: v.id, label: v.name }))} />
+            <ExpenseVendorCurrency vendors={vendors} baseCurrency={cur} lastRates={rates} />
             <Input label="Description" name="description" placeholder="e.g. Office rent — November" required />
             <Select label="Category" name="category" options={EXPENSE_CATEGORIES.map((c) => ({ value: c.value, label: c.label }))} defaultValue="other_expense" />
             <Input label={`Amount (excl. ${tax.name})`} name="amount" inputMode="decimal" placeholder="0.00" required />

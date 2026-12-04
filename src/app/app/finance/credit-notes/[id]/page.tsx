@@ -6,6 +6,7 @@ import { PageHeader, Td, Th } from "@/components/app/ui";
 import { db, schema } from "@/db";
 import { lineTaxOption, taxSummary } from "@/lib/finance-utils";
 import { formatDate, formatMoney } from "@/lib/format";
+import { formatRate } from "@/lib/fx";
 import { amountInWords } from "@/lib/money";
 import { packFor, requireWorkspace } from "@/lib/tenancy";
 import { PrintButton } from "../../_components/print-button";
@@ -19,7 +20,7 @@ export default async function CreditNotePage({ params }: PageProps<"/app/finance
   const id = Number((await params).id);
   if (!Number.isInteger(id)) notFound();
   const pack = packFor(ws);
-  const cur = ws.org.currency;
+  const baseCur = ws.org.currency;
   const [row] = await db
     .select({ n: schema.creditNotes, inv: schema.invoices })
     .from(schema.creditNotes)
@@ -28,6 +29,7 @@ export default async function CreditNotePage({ params }: PageProps<"/app/finance
     .limit(1);
   if (!row) notFound();
   const { n, inv } = row;
+  const cur = n.currency ?? baseCur;
   const lines = await db.select().from(schema.creditNoteLines).where(eq(schema.creditNoteLines.creditNoteId, n.id)).orderBy(schema.creditNoteLines.id);
   const tax = taxSummary(pack, lines, inv.placeOfSupply, ws.org.state);
 
@@ -135,6 +137,14 @@ export default async function CreditNotePage({ params }: PageProps<"/app/finance
                 <dt>Total credit</dt>
                 <dd className="tabular-nums">{formatMoney(n.total, cur)}</dd>
               </div>
+              {n.currency && (
+                <div className="flex justify-between text-ink-soft">
+                  <dt>
+                    In {baseCur} @ {formatRate(n.exchangeRate)}
+                  </dt>
+                  <dd className="tabular-nums">{formatMoney(n.baseTotal ?? n.total, baseCur)}</dd>
+                </div>
+              )}
             </dl>
           </div>
         </div>

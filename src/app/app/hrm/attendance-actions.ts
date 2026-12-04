@@ -8,6 +8,7 @@ import { ctxOf, logActivity } from "@/lib/activity";
 import { isValidYmd, isWeekend } from "@/lib/hrm";
 import { authorizeDecision, decideRegularization, holidaySet, upsertAttendance } from "@/lib/hrm-data";
 import { notifyRegularizationDecided } from "@/lib/notify";
+import { effectiveShift } from "@/lib/shifts-data";
 import { weekendOf } from "@/lib/countries";
 import { requireWorkspace } from "@/lib/tenancy";
 
@@ -37,7 +38,9 @@ export async function saveAttendance(fd: FormData) {
     const inT = String(fd.get("checkIn") ?? "");
     const outT = String(fd.get("checkOut") ?? "");
     const checkIn = TIME.test(inT) ? inT : null;
-    const checkOut = TIME.test(outT) && (!checkIn || outT >= checkIn) ? outT : null;
+    // Overnight shifts legitimately check out "earlier" than they checked in.
+    const overnight = checkIn && outT && outT < checkIn ? (await effectiveShift(orgId, employeeId, date))?.overnight === true : false;
+    const checkOut = TIME.test(outT) && (!checkIn || outT >= checkIn || overnight) ? outT : null;
     await upsertAttendance(orgId, employeeId, date, { status: status as Status, checkIn, checkOut });
     await logActivity(ctxOf(ws), { module: "hrm", entityType: "attendance", entityId: employeeId, action: "marked", summary: `Marked ${emp.name} ${status.replace("_", " ")} on ${date}` });
   }

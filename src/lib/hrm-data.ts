@@ -7,6 +7,7 @@ import { weekendOf } from "./countries";
 import { addDaysYmd, formatDate } from "./format";
 import { emitEvent } from "./integrations/events";
 import { ONBOARDING_TEMPLATE, OFFBOARDING_TEMPLATE, countLeaveDays, isValidYmd, leaveBalance, workingDates } from "./hrm";
+import { attendanceMetrics } from "./shifts-data";
 import { REGULARIZATION_STATUSES_ALLOWED, canDecideRequest, parseRegularizationTimes, regularizationDateError } from "./approvals";
 
 export async function holidaySet(orgId: number, from: string, to: string) {
@@ -252,9 +253,10 @@ export async function upsertAttendance(
   orgId: number,
   employeeId: number,
   date: string,
-  v: { status: (typeof schema.ATTENDANCE_STATUSES)[number]; checkIn?: string | null; checkOut?: string | null; note?: string | null },
+  v: { status: (typeof schema.ATTENDANCE_STATUSES)[number]; checkIn?: string | null; checkOut?: string | null; note?: string | null; source?: "manual" | "self" | "biometric" },
 ) {
-  const values = { orgId, employeeId, date, status: v.status, checkIn: v.checkIn ?? null, checkOut: v.checkOut ?? null, note: v.note ?? null, leaveRequestId: null };
+  const metrics = await attendanceMetrics(orgId, employeeId, date, v.status, v.checkIn, v.checkOut);
+  const values = { orgId, employeeId, date, status: v.status, checkIn: v.checkIn ?? null, checkOut: v.checkOut ?? null, note: v.note ?? null, leaveRequestId: null, source: v.source ?? "manual", ...metrics };
   await db
     .insert(schema.attendance)
     .values(values)

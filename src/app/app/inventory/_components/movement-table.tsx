@@ -12,6 +12,8 @@ export const MOVE_TONE: Record<string, Tone> = {
   transfer_out: "butter",
   adjustment: "card",
   sale_return: "lime",
+  production_in: "mint",
+  production_out: "peach",
 };
 
 export type MovementRow = {
@@ -26,6 +28,8 @@ export type MovementRow = {
   sku: string;
   warehouse: string;
   balance?: number;
+  /** Batch / serial labels touched by this movement. */
+  lots?: string;
 };
 
 export function TypeBadge({ type }: { type: string }) {
@@ -71,6 +75,7 @@ export function MovementTable({ rows, showProduct = true, showBalance = false }:
             <Td className="text-ink-soft">{m.warehouse}</Td>
             <Td className="text-ink-soft">
               {m.reference ?? "—"}
+              {m.lots && <p className="font-mono text-xs text-ink-mute">{m.lots}</p>}
               {m.note && <p className="text-xs text-ink-mute">{m.note}</p>}
             </Td>
             {showBalance && <Td className="text-right tabular-nums">{fmtQty(m.balance ?? 0)}</Td>}

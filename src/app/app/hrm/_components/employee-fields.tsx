@@ -22,7 +22,7 @@ export function PersonalFields({ e, pack }: { e?: Employee; pack?: CountryPack }
   );
 }
 
-export function JobFields({ e, departments, managers, joinDefault }: { e?: Employee; departments: Opt[]; managers: Opt[]; joinDefault?: string }) {
+export function JobFields({ e, departments, managers, shifts = [], joinDefault }: { e?: Employee; departments: Opt[]; managers: Opt[]; shifts?: Opt[]; joinDefault?: string }) {
   return (
     <div className="grid gap-4 sm:grid-cols-2">
       <Input label="Designation" name="designation" defaultValue={e?.designation} required />
@@ -32,6 +32,8 @@ export function JobFields({ e, departments, managers, joinDefault }: { e?: Emplo
       <Input label="Work location" name="workLocation" defaultValue={e?.workLocation ?? ""} placeholder="Head office / Remote" />
       <Input label="Join date" name="joinDate" type="date" defaultValue={e?.joinDate ?? joinDefault} required />
       <Input label="Probation ends" name="probationEndDate" type="date" defaultValue={e?.probationEndDate ?? ""} />
+      <Select label="Default shift" name="defaultShiftId" placeholder="— None —" options={shifts} defaultValue={e?.defaultShiftId ?? ""} />
+      <Input label="Biometric ID (device PIN)" name="biometricId" defaultValue={e?.biometricId ?? ""} placeholder="e.g. 1001" autoComplete="off" />
     </div>
   );
 }

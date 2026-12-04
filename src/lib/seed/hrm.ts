@@ -3,10 +3,13 @@ import { and, eq } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { logActivity, type Ctx } from "@/lib/activity";
 import { packOf } from "@/lib/countries";
+import { generateDeviceSecret, hashSecret } from "@/lib/biometric";
 import { addDaysYmd, todayYmd } from "@/lib/format";
 import { eachDate, isWeekend, monthRange, shiftMonth, workingDates } from "@/lib/hrm";
 import { createChecklist } from "@/lib/hrm-data";
 import { nextNumber } from "@/lib/sequence";
+import { computeShiftMetrics, fromMinutes, shiftLength, toMinutes } from "@/lib/shifts";
+import { seedHrmExtras } from "./hrm-extras";
 
 type EmpType = (typeof schema.EMPLOYMENT_TYPES)[number];
 type Spec = {
@@ -175,6 +178,26 @@ export async function seedHrm(ctx: Ctx): Promise<void> {
     };
   };
 
+  /* Shifts: General for most, an alternate shift for operations, plus a night shift for rosters */
+  const shiftDefs = isAE
+    ? [
+        { name: "General", startTime: "08:00", endTime: "17:00", breakMinutes: 60, graceMinutes: 15, color: "sky" },
+        { name: "Afternoon", startTime: "14:00", endTime: "22:00", breakMinutes: 30, graceMinutes: 10, color: "peach" },
+        { name: "Night", startTime: "22:00", endTime: "06:00", breakMinutes: 30, graceMinutes: 10, color: "lilac" },
+      ]
+    : [
+        { name: "General", startTime: "09:30", endTime: "18:30", breakMinutes: 60, graceMinutes: 15, color: "sky" },
+        { name: "Morning", startTime: "06:00", endTime: "14:00", breakMinutes: 30, graceMinutes: 10, color: "butter" },
+        { name: "Night", startTime: "22:00", endTime: "06:00", breakMinutes: 30, graceMinutes: 10, color: "lilac" },
+      ];
+  const shiftRows = await db
+    .insert(schema.shifts)
+    .values(shiftDefs.map((s) => ({ orgId, ...s, overnight: toMinutes(s.endTime) < toMinutes(s.startTime) })))
+    .returning();
+  const [shiftGeneral, shiftAlt, shiftNight] = shiftRows;
+  const shiftKey = (k: string) => (k === "sandeep" ? shiftAlt : shiftGeneral);
+  const NO_BIOMETRIC = new Set(["intern", "farhan", "pooja"]);
+
   const ids = new Map<string, number>();
   const empRows = new Map<string, { id: number; joinDate: string; exitDate: string | null }>();
   for (const [i, s] of specs.entries()) {
@@ -204,6 +227,8 @@ export async function seedHrm(ctx: Ctx): Promise<void> {
         workLocation: s.loc,
         joinDate,
         probationEndDate: s.type === "contract" || s.joinAgo > 400 ? null : addDaysYmd(joinDate, isAE ? pack.hr.probationMonths * 30 : 90),
+        defaultShiftId: shiftKey(s.key).id,
+        biometricId: NO_BIOMETRIC.has(s.key) ? null : String(1001 + i),
         status: s.key === "pooja" ? "exited" : s.key === "tanvi" ? "notice" : "active",
         exitDate,
         exitReason: s.key === "pooja" ? "Better opportunity" : s.key === "tanvi" ? (isAE ? "Relocating to home country" : "Relocating to another city") : null,
@@ -259,16 +284,29 @@ export async function seedHrm(ctx: Ctx): Promise<void> {
       }
       if (date === today && k === "ceo") continue; // leave today open for the check-in demo
       const r = hash(e.id, date);
-      const inT = `09:${String(5 + (r % 45)).padStart(2, "0")}`;
-      const outT = `18:${String(r % 50).padStart(2, "0")}`;
+      const shift = shiftKey(k);
+      const s0 = toMinutes(shift.startTime);
+      const e0 = s0 + shiftLength(shift.startTime, shift.endTime);
+      // Mostly on time; ~8% late, some long days (overtime) and the odd early exit.
+      const inT = fromMinutes(r % 13 === 0 ? s0 + 20 + (r % 9) : s0 - 20 + (r % 29));
+      const outT = fromMinutes(r % 9 === 0 ? e0 + 50 + (r % 30) : r % 17 === 0 ? e0 - 60 + (r % 20) : e0 + (r % 14));
       let status: (typeof schema.ATTENDANCE_STATUSES)[number] = "present";
       if (date !== today) status = r < 80 ? "present" : r < 88 ? "wfh" : r < 92 ? "half_day" : r < 95 ? "absent" : "present";
+      const checkIn = status === "absent" ? null : inT;
+      const checkOut = status === "absent" || date === today ? null : status === "half_day" ? fromMinutes(s0 + 270) : outT;
+      const m = checkIn ? computeShiftMetrics(shift, checkIn, checkOut) : null;
+      const half = status === "half_day";
       att.set(key(e.id, date), {
         ...base,
         status,
-        checkIn: status === "absent" ? null : inT,
-        checkOut: status === "absent" || date === today ? null : status === "half_day" ? "13:30" : outT,
+        checkIn,
+        checkOut,
         note: status === "absent" ? "Uninformed absence" : null,
+        shiftId: m ? shift.id : null,
+        lateMinutes: m?.late ?? 0,
+        earlyMinutes: half ? 0 : (m?.early ?? 0),
+        overtimeMinutes: half ? 0 : (m?.overtime ?? 0),
+        workedMinutes: m?.worked ?? null,
       });
     }
   }
@@ -322,6 +360,32 @@ export async function seedHrm(ctx: Ctx): Promise<void> {
     }
   }
 
+  /* Biometric terminal with the last week of punches; the matching attendance rows are tagged as biometric */
+  const [device] = await db
+    .insert(schema.attendanceDevices)
+    .values({ orgId, name: "Main entrance", serialNumber: `DEMO-${orgId}-MAIN`, secretHash: hashSecret(generateDeviceSecret()), secretHint: "…demo", lastSeenAt: new Date(), lastIp: "203.0.113.24" })
+    .returning({ id: schema.attendanceDevices.id });
+  const pinOf = new Map<number, string>();
+  for (const [i, sp] of specs.entries()) if (!NO_BIOMETRIC.has(sp.key)) pinOf.set(ids.get(sp.key)!, String(1001 + i));
+  const sec = (n: number) => String(n % 60).padStart(2, "0");
+  type Punch = typeof schema.attendancePunches.$inferInsert;
+  const punches: Punch[] = [];
+  for (const a of att.values()) {
+    const pin = pinOf.get(a.employeeId);
+    if (!pin || a.date < addDaysYmd(today, -7) || !a.checkIn || (a.status !== "present" && a.status !== "half_day")) continue;
+    const n = hash(a.employeeId, a.date);
+    punches.push({ orgId, deviceId: device.id, pin, employeeId: a.employeeId, punchTime: `${a.date} ${a.checkIn}:${sec(n)}`, state: 0, verifyMode: 1, source: "adms" });
+    if (a.checkOut) punches.push({ orgId, deviceId: device.id, pin, employeeId: a.employeeId, punchTime: `${a.date} ${a.checkOut}:${sec(n + 17)}`, state: 1, verifyMode: 1, source: "adms" });
+    a.source = "biometric";
+  }
+  // A visitor / not-yet-mapped card shows up as an unmatched PIN.
+  const yest = addDaysYmd(today, -1);
+  punches.push(
+    { orgId, deviceId: device.id, pin: "9001", employeeId: null, punchTime: `${yest} 10:02:13`, state: 0, verifyMode: 15, source: "adms" },
+    { orgId, deviceId: device.id, pin: "9001", employeeId: null, punchTime: `${yest} 16:40:55`, state: 1, verifyMode: 15, source: "adms" },
+  );
+  for (let i = 0; i < punches.length; i += 100) await db.insert(schema.attendancePunches).values(punches.slice(i, i + 100)).onConflictDoNothing();
+
   const attRows = [...att.values()];
   for (let i = 0; i < attRows.length; i += 80) await db.insert(schema.attendance).values(attRows.slice(i, i + 80));
 
@@ -334,6 +398,20 @@ export async function seedHrm(ctx: Ctx): Promise<void> {
   }
   const leaving = empRows.get("tanvi")!;
   await createChecklist(orgId, leaving.id, "offboarding", leaving.exitDate!);
+
+  const specByKey = new Map(specs.map((x) => [x.key, x]));
+  await seedHrmExtras({
+    ctx,
+    today,
+    isAE,
+    currency: pack.currency,
+    ids,
+    deptOf: (key) => deptId(specByKey.get(key)?.dept ?? null),
+    activeKeys: specs.filter((x) => x.key !== "pooja").map((x) => x.key),
+    shiftFor: shiftKey,
+    night: shiftNight,
+    hash,
+  });
 
   await logActivity(ctx, { module: "hrm", entityType: "employee", action: "seeded", summary: `Loaded ${specs.length} sample employees across ${deptRows.length} departments` });
 }

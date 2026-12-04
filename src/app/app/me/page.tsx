@@ -12,13 +12,18 @@ import { EXPENSE_CATEGORIES } from "@/lib/accounting";
 import { CLAIM_TONE, claimCategoryLabel, claimTaxOptions, myClaims } from "@/lib/claims";
 import { monthRange } from "@/lib/hrm";
 import { leaveBalances, resolveMyEmployee } from "@/lib/hrm-data";
+import { openOvernightRow } from "@/lib/shifts-data";
 import { hasFeature, packFor, planModules, requireWorkspace, type ActiveWorkspace } from "@/lib/tenancy";
 import { MiniCalendar } from "../hrm/_components/mini-calendar";
 import { DocumentList, listDocuments } from "../hrm/[id]/documents-tab";
 import { RegularizationCard, TeamApprovals } from "./team-approvals";
+import { MyOkrs, MyRoster, MySurveys } from "./_widgets";
 import { applyMyLeave, cancelMyLeave, checkIn, checkOut, submitMyClaim, withdrawMyClaim } from "./actions";
 
 export const metadata: Metadata = { title: "My space" };
+
+// Full-width, thumb-sized on phones; regular size from the sm breakpoint.
+const CHECK_BTN = "h-14 w-full text-base sm:h-10 sm:w-auto sm:text-sm";
 
 export default async function MySpacePage({ searchParams }: { searchParams: Promise<{ error?: string }> }) {
   const sp = await searchParams;
@@ -71,6 +76,8 @@ export default async function MySpacePage({ searchParams }: { searchParams: Prom
 
   const myDocs = await listDocuments(orgId, emp.id);
   const todayRow = att.find((a) => a.date === today);
+  const overnightOpen = todayRow?.checkIn ? null : await openOvernightRow(orgId, emp.id, today);
+  const hrmOn = planModules(ws).includes("hrm");
   const present = att.filter((a) => a.status === "present" || a.status === "wfh").length;
   const activeBalances = balances.filter((b) => b.type.active);
 
@@ -128,34 +135,42 @@ export default async function MySpacePage({ searchParams }: { searchParams: Prom
           </dl>
         </Card>
 
-        <Card title={`Today · ${formatDate(today)}`}>
+        <Card title={`Today · ${formatDate(today)}`} className="order-first lg:order-none">
           <div className="mb-4 flex flex-wrap items-center gap-3 text-sm">
-            {todayRow ? <StatusBadge value={todayRow.status} /> : <Badge>not checked in</Badge>}
+            {overnightOpen ? <Badge tone="lilac">overnight shift in progress</Badge> : todayRow ? <StatusBadge value={todayRow.status} /> : <Badge>not checked in</Badge>}
+            {overnightOpen && <span>In <strong>{overnightOpen.checkIn}</strong> yesterday</span>}
             {todayRow?.checkIn && <span>In <strong>{todayRow.checkIn}</strong></span>}
             {todayRow?.checkOut && <span>Out <strong>{todayRow.checkOut}</strong></span>}
           </div>
           <div className="flex flex-wrap gap-3">
-            {!todayRow?.checkIn && (
+            {!todayRow?.checkIn && !overnightOpen && (
               <>
-                <ActionForm action={checkIn} resetOnSuccess={false}>
+                <ActionForm action={checkIn} resetOnSuccess={false} className="w-full sm:w-auto">
                   <input type="hidden" name="mode" value="present" />
-                  <SubmitButton variant="signal">Check in</SubmitButton>
+                  <SubmitButton variant="signal" className={CHECK_BTN}>Check in</SubmitButton>
                 </ActionForm>
-                <ActionForm action={checkIn} resetOnSuccess={false}>
+                <ActionForm action={checkIn} resetOnSuccess={false} className="w-full sm:w-auto">
                   <input type="hidden" name="mode" value="wfh" />
-                  <SubmitButton variant="outline">Check in (WFH)</SubmitButton>
+                  <SubmitButton variant="outline" className={CHECK_BTN}>Check in (WFH)</SubmitButton>
                 </ActionForm>
               </>
             )}
-            {todayRow?.checkIn && !todayRow.checkOut && (
-              <ActionForm action={checkOut} resetOnSuccess={false}>
-                <SubmitButton>Check out</SubmitButton>
+            {((todayRow?.checkIn && !todayRow.checkOut) || overnightOpen) && (
+              <ActionForm action={checkOut} resetOnSuccess={false} className="w-full sm:w-auto">
+                <SubmitButton className={CHECK_BTN}>Check out</SubmitButton>
               </ActionForm>
             )}
             {todayRow?.checkOut && <p className="text-sm text-ink-soft">All done for today. See you tomorrow!</p>}
           </div>
         </Card>
       </div>
+
+      {hrmOn && (
+        <div className="mt-6 grid gap-6 lg:grid-cols-2">
+          <MyRoster ws={ws} emp={emp} today={today} />
+          <MySurveys orgId={orgId} emp={emp} today={today} />
+        </div>
+      )}
 
       <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {activeBalances.slice(0, 3).map((b) => (
@@ -170,6 +185,7 @@ export default async function MySpacePage({ searchParams }: { searchParams: Prom
       )}
 
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
+        <div id="leave" className="scroll-mt-20">
         <Card title="Apply for leave" className="h-fit">
           <ActionForm action={applyMyLeave} className="grid gap-3 sm:grid-cols-2">
             <Select label="Leave type" name="leaveTypeId" placeholder="Select…" options={activeBalances.map((b) => ({ value: b.type.id, label: b.type.name }))} className="sm:col-span-2" />
@@ -184,6 +200,7 @@ export default async function MySpacePage({ searchParams }: { searchParams: Prom
             </div>
           </ActionForm>
         </Card>
+        </div>
 
         <Card title="My requests">
           {requests.length === 0 ? (
@@ -228,6 +245,8 @@ export default async function MySpacePage({ searchParams }: { searchParams: Prom
         </Card>
       </div>
 
+      {hrmOn && hasFeature(ws, "performance") && <MyOkrs orgId={orgId} empId={emp.id} today={today} />}
+
       {sp.error && <p role="alert" className="mt-6 rounded-xl bg-signal/10 px-4 py-3 text-sm text-signal">{sp.error}</p>}
       <TeamApprovals orgId={orgId} managerId={emp.id} today={today} />
 
@@ -243,7 +262,16 @@ export default async function MySpacePage({ searchParams }: { searchParams: Prom
 
         <MyLetters orgId={orgId} employeeId={emp.id} />
 
-        <Card title="My payslips">
+        <Card
+          title="My payslips"
+          actions={
+            ws.org.country === "IN" && planModules(ws).includes("payroll") ? (
+              <Link href={`/app/payroll/declarations/${emp.id}`} className="text-xs font-medium underline underline-offset-4">
+                Tax declaration
+              </Link>
+            ) : null
+          }
+        >
           {slips.length === 0 ? (
             <EmptyState title="No payslips yet">Payslips appear here once payroll for a month is approved.</EmptyState>
           ) : (

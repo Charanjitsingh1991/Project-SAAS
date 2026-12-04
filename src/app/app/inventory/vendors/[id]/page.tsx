@@ -7,16 +7,22 @@ import { Card, EmptyState, PageHeader, Stat, StatusBadge, Table, Td, Th } from "
 import { db, schema } from "@/db";
 import { formatDate, formatMoney } from "@/lib/format";
 import { packFor, requireWorkspace } from "@/lib/tenancy";
+import { appOrigin } from "@/lib/url";
+import { portalUrl } from "@/lib/vendor-portal";
 import { deleteVendor } from "../../actions";
+import { disablePortalLink, emailPortalLinkAction, generatePortalLink } from "../../portal-actions";
+import { CopyField } from "../../_components/copy-field";
+import { ErrorBanner } from "../../_components/parts";
 import { inventoryTax } from "../../_components/tax";
 import { VendorForm } from "../../_components/vendor-form";
 import { INVENTORY_TABS } from "../../tabs";
 
 export const metadata: Metadata = { title: "Vendor" };
 
-export default async function VendorPage({ params }: { params: Promise<{ id: string }> }) {
+export default async function VendorPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ portal?: string; portalError?: string }> }) {
   const ws = await requireWorkspace({ module: "inventory" });
   const id = Number((await params).id);
+  const sp = await searchParams;
   if (!Number.isInteger(id)) notFound();
   const orgId = ws.org.id;
   const cur = ws.org.currency;
@@ -57,6 +63,35 @@ export default async function VendorPage({ params }: { params: Promise<{ id: str
         <Stat label="Received value" value={formatMoney(spend, cur)} tone="mint" />
         <Stat label="Unpaid bills" value={formatMoney(unpaid, cur)} tone={unpaid > 0 ? "peach" : "card"} />
       </div>
+
+      <ErrorBanner message={sp.portalError} />
+      {sp.portal && <p className="mb-5 rounded-xl bg-mint/60 px-4 py-2.5 text-sm">{{ ready: "Portal link ready — copy it or email it to the vendor.", emailed: "Portal link emailed to the vendor.", disabled: "Portal disabled — the old link no longer works." }[sp.portal] ?? ""}</p>}
+
+      <Card title="Supplier portal" className="mb-6">
+        <p className="mb-3 text-sm text-ink-soft">
+          A private link where this vendor sees only its own purchase orders, can acknowledge them, confirm delivery dates and share tracking details. Regenerating the link invalidates the old one.
+        </p>
+        {vendor.portalToken ? (
+          <>
+            <CopyField value={portalUrl(await appOrigin(), vendor.portalToken)} label="Supplier portal link" />
+            <div className="mt-3 flex flex-wrap gap-2">
+              <ActionButton action={emailPortalLinkAction} fields={{ id }} className="h-9 px-4">
+                {vendor.email ? `Email link to ${vendor.email}` : "Email link (add an email first)"}
+              </ActionButton>
+              <ActionButton action={generatePortalLink} fields={{ id }} confirm="Regenerate the link? The current link stops working immediately." className="h-9 px-4">
+                Regenerate
+              </ActionButton>
+              <ActionButton action={disablePortalLink} fields={{ id }} confirm="Disable the portal for this vendor?" className="h-9 px-4 text-signal">
+                Disable
+              </ActionButton>
+            </div>
+          </>
+        ) : (
+          <ActionButton action={generatePortalLink} fields={{ id }} className="h-9 bg-ink px-5 text-paper hover:bg-ink/85">
+            Create portal link
+          </ActionButton>
+        )}
+      </Card>
 
       <Card title="Details">
         <VendorForm vendor={vendor} tax={tax} />

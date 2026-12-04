@@ -1,4 +1,5 @@
 import "server-only";
+import { invoiceBaseBalanceSql } from "@/lib/fx-sql";
 import { and, asc, desc, eq, gte, inArray, isNotNull, like, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { addDaysYmd, daysBetween, formatDate, formatMoney, formatPeriod, todayYmd } from "@/lib/format";
@@ -27,7 +28,8 @@ const mk = (tool: string, r: Omit<ToolResult, "tool">): ToolResult => ({ tool, .
 
 const NOT_VOID = ["draft", "void"] as const;
 const OPEN_STAGES = ["lead", "qualified", "proposal", "negotiation"] as const;
-const balanceSql = sql<number>`${schema.invoices.total} - ${schema.invoices.amountPaid} - ${schema.invoices.amountCredited}`;
+// Base currency, so foreign-currency invoices add up correctly.
+const balanceSql = invoiceBaseBalanceSql;
 
 function openInvoiceWhere(orgId: number, today: string, minDays = 0) {
   return and(

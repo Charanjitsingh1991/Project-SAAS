@@ -1,3 +1,6 @@
+import { sendDueDigests } from "@/lib/digest";
+import { todayYmd } from "@/lib/format";
+import { announceDueSurveys } from "@/lib/surveys-data";
 import { retryDueDeliveries } from "@/lib/integrations/deliver";
 import { pruneThrottle } from "@/lib/throttle";
 import { pruneUnverified } from "@/lib/verification";
@@ -16,5 +19,14 @@ export async function GET(req: Request) {
   // Daily housekeeping rides on this job: old throttle rows, stale codes, abandoned unverified sign-ups.
   await pruneThrottle();
   const prunedSignups = await pruneUnverified();
-  return Response.json({ ok: true, attempted, prunedSignups });
+  // Scheduled analytics e-mail digests ride on this daily job (each subscription decides if it is due today).
+  const digests = await sendDueDigests().catch((e) => {
+    console.error("sendDueDigests failed", e);
+    return { sent: 0, failed: 0, skipped: 0 };
+  });
+  const surveys = await announceDueSurveys(todayYmd()).catch((e) => {
+    console.error("announceDueSurveys failed", e);
+    return 0;
+  });
+  return Response.json({ ok: true, attempted, prunedSignups, digests, surveys });
 }

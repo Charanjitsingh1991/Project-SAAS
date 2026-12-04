@@ -4,6 +4,7 @@ import { Card, EmptyState, PageHeader } from "@/components/app/ui";
 import { db, schema } from "@/db";
 import { MOVEMENT_TYPES } from "@/db/schema";
 import { addDaysYmd } from "@/lib/format";
+import { movementLots } from "@/lib/batches";
 import { getWarehouses } from "@/lib/inventory-data";
 import { requireWorkspace } from "@/lib/tenancy";
 import { MovementTable } from "../_components/movement-table";
@@ -57,6 +58,9 @@ export default async function MovementsPage({ searchParams }: { searchParams: Pr
     getWarehouses(orgId),
   ]);
 
+  const lots = await movementLots(orgId, rows.map((r) => r.id));
+  const withLots = rows.map((r) => ({ ...r, lots: lots.get(r.id) }));
+
   return (
     <>
       <PageHeader title="Inventory" description="Every signed stock movement, newest first." tabs={INVENTORY_TABS("movements")} actions={<ExportLink href="/api/export/stock_movements" />} />
@@ -85,7 +89,7 @@ export default async function MovementsPage({ searchParams }: { searchParams: Pr
       </form>
 
       <Card title={`Movements (${rows.length}${rows.length === LIMIT ? "+" : ""})`}>
-        {rows.length === 0 ? <EmptyState title="No movements match">Adjust the filters or record stock activity.</EmptyState> : <MovementTable rows={rows} />}
+        {rows.length === 0 ? <EmptyState title="No movements match">Adjust the filters or record stock activity.</EmptyState> : <MovementTable rows={withLots} />}
       </Card>
     </>
   );

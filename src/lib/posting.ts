@@ -8,6 +8,8 @@ import { REIMBURSEMENT_CODE, parseBreakdown, type PayslipBreakdown } from "./pay
 import { activeModules, effectivePlan, planHas } from "./plans";
 import { accessFor } from "./trial";
 import { postJournal, reverseJournal } from "./ledger";
+import { baseAmounts, isForeign, normalizeDocFx, planBillPayment, planCollection, planCreditNote, planInvoice, planRefund } from "./fx";
+import { lastRates, receivableBalance, recordRate } from "./fx-data";
 import { taxOf } from "./money";
 import { nextNumber } from "./sequence";
 import { emitEvent } from "./integrations/events";
@@ -61,11 +63,19 @@ export type InvoiceLineInput = {
   taxRate: number; // percent
   /** Country tax code (SR/ZR/EX, GST18…); inferred from the rate when omitted. */
   taxCode?: string | null;
+  /** HSN (goods) / SAC (services) code. */
+  hsnCode?: string | null;
 };
 
-/** Replace an invoice's lines and recompute subtotal / tax / total. Only for drafts. */
+/** Replace an invoice's lines and recompute subtotal / tax / total (and their base-currency equivalents). Only for drafts. */
 export async function saveInvoiceLines(ctx: Ctx, invoiceId: number, lines: InvoiceLineInput[]) {
-  const pack = packOf(await orgRow(ctx.orgId));
+  const org = await orgRow(ctx.orgId);
+  const pack = packOf(org);
+  const [invRow] = await db
+    .select({ currency: schema.invoices.currency, exchangeRate: schema.invoices.exchangeRate })
+    .from(schema.invoices)
+    .where(and(eq(schema.invoices.id, invoiceId), eq(schema.invoices.orgId, ctx.orgId)))
+    .limit(1);
   const computed = lines.map((l, i) => {
     const amount = Math.round(l.quantity * l.unitPrice);
     const opt = taxOption(pack, l.taxCode, l.taxRate);
@@ -84,6 +94,7 @@ export async function saveInvoiceLines(ctx: Ctx, invoiceId: number, lines: Invoi
         unitPrice: l.unitPrice,
         taxRate: l.taxRate,
         taxCode: l.taxCode,
+        hsnCode: l.hsnCode?.trim() || null,
         amount: l.amount,
         taxAmount: l.taxAmount,
         sortOrder: l.sortOrder,
@@ -92,9 +103,11 @@ export async function saveInvoiceLines(ctx: Ctx, invoiceId: number, lines: Invoi
   }
   const subtotal = computed.reduce((s, l) => s + l.amount, 0);
   const taxTotal = computed.reduce((s, l) => s + l.taxAmount, 0);
+  const foreign = invRow && isForeign(invRow.currency, org.currency);
+  const base = foreign ? baseAmounts({ subtotal, taxTotal }, invRow.currency!, org.currency, invRow.exchangeRate) : null;
   await db
     .update(schema.invoices)
-    .set({ subtotal, taxTotal, total: subtotal + taxTotal })
+    .set({ subtotal, taxTotal, total: subtotal + taxTotal, baseSubtotal: base?.subtotal ?? null, baseTaxTotal: base?.taxTotal ?? null, baseTotal: base?.total ?? null })
     .where(and(eq(schema.invoices.id, invoiceId), eq(schema.invoices.orgId, ctx.orgId)));
   return { subtotal, taxTotal, total: subtotal + taxTotal };
 }
@@ -111,11 +124,19 @@ export type InvoiceHeaderInput = {
   notes?: string | null;
   dealId?: number | null;
   projectId?: number | null;
+  /** Foreign document currency and its rate to the workspace currency; omitted/base = workspace currency. */
+  currency?: string | null;
+  exchangeRate?: number | null;
+  customerCity?: string | null;
+  customerPincode?: string | null;
+  customerCountry?: string | null;
 };
 
 /** Create a draft invoice with an auto number. Returns its id and number. */
 export async function createDraftInvoice(ctx: Ctx, header: InvoiceHeaderInput, lines: InvoiceLineInput[]) {
   const issueDate = header.issueDate ?? today();
+  const fx = normalizeDocFx((await orgRow(ctx.orgId)).currency, header.currency, header.exchangeRate);
+  if ("error" in fx) throw new Error(fx.error);
   const number = await nextNumber(ctx.orgId, "invoice");
   const [inv] = await db
     .insert(schema.invoices)
@@ -133,10 +154,16 @@ export async function createDraftInvoice(ctx: Ctx, header: InvoiceHeaderInput, l
       notes: header.notes ?? null,
       dealId: header.dealId ?? null,
       projectId: header.projectId ?? null,
+      currency: fx.currency,
+      exchangeRate: fx.rate,
+      customerCity: header.customerCity ?? null,
+      customerPincode: header.customerPincode ?? null,
+      customerCountry: header.customerCountry ?? null,
       status: "draft",
     })
     .returning({ id: schema.invoices.id });
   await saveInvoiceLines(ctx, inv.id, lines);
+  if (fx.currency) await recordRate(ctx.orgId, fx.currency, fx.rate, issueDate, "invoice");
   return { id: inv.id, number };
 }
 
@@ -151,17 +178,19 @@ export async function sendInvoice(ctx: Ctx, invoiceId: number): Promise<string |
   if (inv.status !== "draft") return "Only draft invoices can be sent.";
   if (inv.total <= 0) return "Add at least one line with an amount before sending.";
 
+  // Ledger amounts are in the workspace currency, converted once at the invoice's rate.
+  const baseCurrency = (await orgRow(ctx.orgId)).currency;
+  const base = isForeign(inv.currency, baseCurrency) ? baseAmounts(inv, inv.currency!, baseCurrency, inv.exchangeRate) : { subtotal: inv.subtotal, taxTotal: inv.taxTotal, total: inv.total };
   await postJournal(ctx, {
     date: inv.issueDate,
-    memo: `Invoice ${inv.number} — ${inv.customerName}`,
+    memo: `Invoice ${inv.number} — ${inv.customerName}${inv.currency ? ` (${inv.currency})` : ""}`,
     sourceType: "invoice",
     sourceId: inv.id,
-    lines: [
-      { key: "ar", debit: inv.total },
-      { key: "sales", credit: inv.subtotal },
-      { key: "gst_out", credit: inv.taxTotal },
-    ],
+    lines: planInvoice(base),
   });
+  if (inv.currency) {
+    await db.update(schema.invoices).set({ baseSubtotal: base.subtotal, baseTaxTotal: base.taxTotal, baseTotal: base.total }).where(eq(schema.invoices.id, inv.id));
+  }
 
   const auto = await automationsFor(ctx.orgId);
   if (auto.invoiceStockIssue) {
@@ -264,7 +293,7 @@ async function refreshInvoicePaid(ctx: Ctx, invoiceId: number) {
 export async function recordPayment(
   ctx: Ctx,
   invoiceId: number,
-  p: { date: string; amount: number; method: (typeof schema.PAYMENT_METHODS)[number]; reference?: string | null },
+  p: { date: string; amount: number; method: (typeof schema.PAYMENT_METHODS)[number]; reference?: string | null; /** Rate on the payment date (foreign invoices; defaults to the invoice's rate). */ rate?: number | null },
 ): Promise<string | null> {
   const [inv] = await db
     .select()
@@ -278,19 +307,32 @@ export async function recordPayment(
   if (p.amount > balance) return "Amount is more than the balance due.";
   if (p.date < inv.issueDate) return "Payment date can't be before the invoice date.";
 
+  const baseCurrency = (await orgRow(ctx.orgId)).currency;
+  let extra: Partial<typeof schema.payments.$inferInsert> = {};
+  let lines: { key: string; debit?: number; credit?: number }[] = [
+    { key: "bank", debit: p.amount },
+    { key: "ar", credit: p.amount },
+  ];
+  if (isForeign(inv.currency, baseCurrency)) {
+    const paymentRate = p.rate ?? inv.exchangeRate;
+    if (!(paymentRate > 0)) return `Enter the exchange rate to ${baseCurrency}.`;
+    const { arBase } = await receivableBalance(ctx.orgId, inv);
+    const plan = planCollection({ amount: p.amount, docBalance: balance, arBalanceBase: arBase, invoiceRate: inv.exchangeRate, paymentRate, docCurrency: inv.currency!, base: baseCurrency });
+    lines = plan.lines;
+    extra = { exchangeRate: paymentRate, baseAmount: plan.bankBase, arBase: plan.arCleared, fxDiff: plan.fx };
+    await recordRate(ctx.orgId, inv.currency!, paymentRate, p.date, "payment");
+  }
+
   const [pay] = await db
     .insert(schema.payments)
-    .values({ orgId: ctx.orgId, invoiceId, date: p.date, amount: p.amount, method: p.method, reference: p.reference ?? null })
+    .values({ orgId: ctx.orgId, invoiceId, date: p.date, amount: p.amount, method: p.method, reference: p.reference ?? null, ...extra })
     .returning({ id: schema.payments.id });
   await postJournal(ctx, {
     date: p.date,
     memo: `Payment for ${inv.number} — ${inv.customerName}`,
     sourceType: "payment",
     sourceId: pay.id,
-    lines: [
-      { key: "bank", debit: p.amount },
-      { key: "ar", credit: p.amount },
-    ],
+    lines,
   });
   await refreshInvoicePaid(ctx, invoiceId);
   await logActivity(ctx, { module: "finance", entityType: "invoice", entityId: invoiceId, action: "payment", summary: `Recorded payment on ${inv.number}` });
@@ -326,12 +368,19 @@ export type ExpenseInput = {
   reference?: string | null;
   sourceType?: "manual" | "payroll" | "purchase_order";
   sourceId?: number | null;
+  /** Foreign document currency and rate to the workspace currency (amounts above are then in that currency). */
+  currency?: string | null;
+  exchangeRate?: number | null;
 };
 
 /** Record an expense / bill. Posts Dr expense (+ GST input) / Cr bank or AP unless post=false. */
 export async function createExpense(ctx: Ctx, e: ExpenseInput, opts: { post?: boolean } = {}) {
   const tax = e.taxAmount ?? 0;
   const total = e.amount + tax;
+  const baseCurrency = (await orgRow(ctx.orgId)).currency;
+  const fx = normalizeDocFx(baseCurrency, e.currency, e.exchangeRate);
+  if ("error" in fx) throw new Error(fx.error);
+  const base = fx.currency ? baseAmounts({ subtotal: e.amount, taxTotal: tax }, fx.currency, baseCurrency, fx.rate) : { subtotal: e.amount, taxTotal: tax, total };
   const [row] = await db
     .insert(schema.expenses)
     .values({
@@ -350,8 +399,16 @@ export async function createExpense(ctx: Ctx, e: ExpenseInput, opts: { post?: bo
       reference: e.reference ?? null,
       sourceType: e.sourceType ?? "manual",
       sourceId: e.sourceId ?? null,
+      currency: fx.currency,
+      exchangeRate: fx.rate,
+      baseAmount: fx.currency ? base.subtotal : null,
+      baseTaxAmount: fx.currency ? base.taxTotal : null,
+      baseTotal: fx.currency ? base.total : null,
+      paidRate: fx.currency && e.status === "paid" ? fx.rate : null,
+      paidBase: fx.currency && e.status === "paid" ? base.total : null,
     })
     .returning({ id: schema.expenses.id });
+  if (fx.currency) await recordRate(ctx.orgId, fx.currency, fx.rate, e.date, "expense");
 
   if (opts.post !== false) {
     await postJournal(ctx, {
@@ -360,9 +417,9 @@ export async function createExpense(ctx: Ctx, e: ExpenseInput, opts: { post?: bo
       sourceType: "expense",
       sourceId: row.id,
       lines: [
-        { key: e.category, debit: e.amount },
-        { key: "gst_in", debit: tax },
-        { key: e.status === "paid" ? "bank" : "ap", credit: total },
+        { key: e.category, debit: base.subtotal },
+        { key: "gst_in", debit: base.taxTotal },
+        { key: e.status === "paid" ? "bank" : "ap", credit: base.total },
       ],
     });
   }
@@ -371,7 +428,7 @@ export async function createExpense(ctx: Ctx, e: ExpenseInput, opts: { post?: bo
 }
 
 /** Pay an unpaid bill: Dr AP / Cr Bank. */
-export async function payBill(ctx: Ctx, expenseId: number, date: string, method?: (typeof schema.PAYMENT_METHODS)[number]): Promise<string | null> {
+export async function payBill(ctx: Ctx, expenseId: number, date: string, method?: (typeof schema.PAYMENT_METHODS)[number], rate?: number | null): Promise<string | null> {
   const [ex] = await db
     .select()
     .from(schema.expenses)
@@ -379,19 +436,30 @@ export async function payBill(ctx: Ctx, expenseId: number, date: string, method?
     .limit(1);
   if (!ex) return "Bill not found.";
   if (ex.status === "paid") return "This bill is already paid.";
+  const baseCurrency = (await orgRow(ctx.orgId)).currency;
+  let lines: { key: string; debit?: number; credit?: number }[] = [
+    { key: "ap", debit: ex.total },
+    { key: "bank", credit: ex.total },
+  ];
+  let fxCols: Partial<typeof schema.expenses.$inferInsert> = {};
+  if (isForeign(ex.currency, baseCurrency)) {
+    const payRate = rate ?? ex.exchangeRate;
+    if (!(payRate > 0)) return `Enter the exchange rate to ${baseCurrency}.`;
+    const plan = planBillPayment({ total: ex.total, carryingBase: ex.baseTotal ?? ex.total, payRate, docCurrency: ex.currency!, base: baseCurrency });
+    lines = plan.lines;
+    fxCols = { paidRate: payRate, paidBase: plan.bankBase, fxDiff: plan.fx };
+    await recordRate(ctx.orgId, ex.currency!, payRate, date, "bill_payment");
+  }
   await postJournal(ctx, {
     date,
     memo: `Bill payment — ${ex.description}`,
     sourceType: "bill_payment",
     sourceId: ex.id,
-    lines: [
-      { key: "ap", debit: ex.total },
-      { key: "bank", credit: ex.total },
-    ],
+    lines,
   });
   await db
     .update(schema.expenses)
-    .set({ status: "paid", paidDate: date, paymentMethod: method ?? ex.paymentMethod ?? "bank_transfer" })
+    .set({ status: "paid", paidDate: date, paymentMethod: method ?? ex.paymentMethod ?? "bank_transfer", ...fxCols })
     .where(eq(schema.expenses.id, ex.id));
   await logActivity(ctx, { module: "finance", entityType: "expense", entityId: ex.id, action: "paid", summary: `Paid bill: ${ex.description}` });
   return null;
@@ -731,11 +799,37 @@ export async function issueCreditNote(
   const taxTotal = lines.reduce((s, l) => s + (l.taxAmount ?? 0), 0);
   const total = subtotal + taxTotal;
 
+  // Credit notes follow the invoice's currency and rate; a note that settles the invoice also clears the base rounding left on AR.
+  const baseCurrency = (await orgRow(ctx.orgId)).currency;
+  const foreign = isForeign(inv.currency, baseCurrency);
+  const base = foreign ? baseAmounts({ subtotal, taxTotal }, inv.currency!, baseCurrency, inv.exchangeRate) : { subtotal, taxTotal, total };
+  let arResidue = 0;
+  if (foreign && total === inv.total - inv.amountPaid - inv.amountCredited) {
+    const { arBase } = await receivableBalance(ctx.orgId, inv);
+    arResidue = arBase - base.total;
+  }
+
   const [{ n }] = await db.select({ n: sql<number>`count(*)` }).from(schema.creditNotes).where(eq(schema.creditNotes.orgId, ctx.orgId));
   const number = `CN-${String(Number(n) + 1).padStart(4, "0")}`;
   const [cn] = await db
     .insert(schema.creditNotes)
-    .values({ orgId: ctx.orgId, number, invoiceId, date: input.date, reason: input.reason, subtotal, taxTotal, total, restock: input.restock })
+    .values({
+      orgId: ctx.orgId,
+      number,
+      invoiceId,
+      date: input.date,
+      reason: input.reason,
+      subtotal,
+      taxTotal,
+      total,
+      restock: input.restock,
+      currency: foreign ? inv.currency : null,
+      exchangeRate: foreign ? inv.exchangeRate : 1,
+      baseSubtotal: foreign ? base.subtotal : null,
+      baseTaxTotal: foreign ? base.taxTotal : null,
+      baseTotal: foreign ? base.total : null,
+      arBase: foreign ? base.total + arResidue : null,
+    })
     .returning({ id: schema.creditNotes.id });
   await db.insert(schema.creditNoteLines).values(lines.map((l) => ({ ...l, creditNoteId: cn.id })));
 
@@ -744,11 +838,7 @@ export async function issueCreditNote(
     memo: `Credit note ${number} against ${inv.number} — ${input.reason}`,
     sourceType: "credit_note",
     sourceId: cn.id,
-    lines: [
-      { key: "sales_returns", debit: subtotal },
-      { key: "gst_out", debit: taxTotal },
-      { key: "ar", credit: total },
-    ],
+    lines: planCreditNote(base, arResidue),
   });
 
   if (input.restock) {
@@ -794,7 +884,7 @@ export async function issueCreditNote(
 }
 
 /** Refund a customer's credit balance on an invoice (after credit notes/overpayment): Dr AR / Cr bank. */
-export async function refundCustomer(ctx: Ctx, invoiceId: number, amount: number, date: string): Promise<string | null> {
+export async function refundCustomer(ctx: Ctx, invoiceId: number, amount: number, date: string, rate?: number | null): Promise<string | null> {
   const [inv] = await db
     .select()
     .from(schema.invoices)
@@ -803,18 +893,30 @@ export async function refundCustomer(ctx: Ctx, invoiceId: number, amount: number
   if (!inv) return "Invoice not found.";
   const creditBalance = inv.amountPaid + inv.amountCredited - inv.total;
   if (amount <= 0 || amount > creditBalance) return "Refund can't exceed the customer's credit balance on this invoice.";
+  const baseCurrency = (await orgRow(ctx.orgId)).currency;
+  let lines: { key: string; debit?: number; credit?: number }[] = [
+    { key: "ar", debit: amount },
+    { key: "bank", credit: amount },
+  ];
+  let extra: Partial<typeof schema.payments.$inferInsert> = {};
+  if (isForeign(inv.currency, baseCurrency)) {
+    const refundRate = rate ?? inv.exchangeRate;
+    if (!(refundRate > 0)) return `Enter the exchange rate to ${baseCurrency}.`;
+    const { arBase } = await receivableBalance(ctx.orgId, inv);
+    const plan = planRefund({ amount, docCredit: creditBalance, arCreditBase: Math.max(0, -arBase), invoiceRate: inv.exchangeRate, refundRate, docCurrency: inv.currency!, base: baseCurrency });
+    lines = plan.lines;
+    extra = { exchangeRate: refundRate, baseAmount: -plan.bankBase, arBase: -plan.arCleared, fxDiff: plan.fx };
+    await recordRate(ctx.orgId, inv.currency!, refundRate, date, "payment");
+  }
   await postJournal(ctx, {
     date,
     memo: `Refund to ${inv.customerName} — ${inv.number}`,
     sourceType: "payment",
     sourceId: null,
-    lines: [
-      { key: "ar", debit: amount },
-      { key: "bank", credit: amount },
-    ],
+    lines,
   });
   // Record as a negative payment so invoice balances stay consistent.
-  await db.insert(schema.payments).values({ orgId: ctx.orgId, invoiceId, date, amount: -amount, method: "bank_transfer", reference: "Refund" });
+  await db.insert(schema.payments).values({ orgId: ctx.orgId, invoiceId, date, amount: -amount, method: "bank_transfer", reference: "Refund", ...extra });
   await refreshInvoicePaid(ctx, invoiceId);
   return null;
 }
@@ -848,8 +950,14 @@ export async function generateRecurringInvoice(ctx: Ctx, recurringId: number, op
       issueDate: r.nextDate,
       dueDate: plusDays(r.nextDate, terms),
       notes: tpl.notes,
+      // Foreign templates re-bill at the latest rate used for that currency (falls back to the template's own).
+      currency: tpl.currency,
+      exchangeRate: tpl.currency ? ((await lastRates(ctx.orgId))[tpl.currency]?.rate ?? tpl.exchangeRate) : null,
+      customerCity: tpl.customerCity,
+      customerPincode: tpl.customerPincode,
+      customerCountry: tpl.customerCountry,
     },
-    tplLines.map((l) => ({ productId: l.productId, description: l.description, quantity: l.quantity, unitPrice: l.unitPrice, taxRate: l.taxRate, taxCode: l.taxCode })),
+    tplLines.map((l) => ({ productId: l.productId, description: l.description, quantity: l.quantity, unitPrice: l.unitPrice, taxRate: l.taxRate, taxCode: l.taxCode, hsnCode: l.hsnCode })),
   );
   if (r.autoSend) await sendInvoice(ctx, inv.id);
   const months = r.frequency === "monthly" ? 1 : r.frequency === "quarterly" ? 3 : 12;

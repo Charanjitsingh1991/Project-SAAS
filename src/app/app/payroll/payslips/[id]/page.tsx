@@ -61,7 +61,19 @@ export default async function PayslipPage(props: PageProps<"/app/payroll/payslip
         <Link href={isPayroll ? `/app/payroll/${run.id}` : "/app/me"} className="text-sm text-ink-soft underline-offset-4 hover:underline">
           ← Back
         </Link>
-        <PrintButton />
+        <div className="flex items-center gap-4">
+          {pack.code === "IN" && (
+            <>
+              <Link href={`/app/payroll/declarations/${emp.id}`} className="text-sm text-ink-soft underline-offset-4 hover:underline">
+                Tax declaration
+              </Link>
+              <Link href={`/app/payroll/tax-statements/${emp.id}`} className="text-sm text-ink-soft underline-offset-4 hover:underline">
+                Form 16
+              </Link>
+            </>
+          )}
+          <PrintButton />
+        </div>
       </div>
 
       <article className="rounded-[20px] border border-line bg-card p-8 print:rounded-none print:border-0 print:p-0">

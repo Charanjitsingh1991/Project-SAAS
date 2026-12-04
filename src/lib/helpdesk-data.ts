@@ -1,9 +1,10 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
-import { and, asc, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
 import type { PRIORITIES, TICKET_CHANNELS } from "@/db/schema";
 import { logActivity } from "./activity";
+import { orgEntitlements } from "./entitlements";
 import { emitEvent } from "./integrations/events";
 import { slaDue, slugify, statusPatch, type TicketStatus } from "./helpdesk";
 import { DEFAULT_SLA } from "./org";
@@ -88,7 +89,34 @@ export type NewTicket = {
   category?: string | null;
   priority: Priority;
   assigneeId?: number | null;
+  /** WhatsApp requesters have a phone instead of an email (pass ""). */
+  requesterPhone?: string | null;
+  /** Thread key per channel (WhatsApp number, chat session, first email Message-ID). */
+  channelRef?: string | null;
+  /** Provider id of the first message, to dedupe webhook retries. */
+  externalId?: string | null;
+  /** Create a CRM contact for an unknown requester (inbound channels), when the CRM module is on. */
+  autoContact?: boolean;
 };
+
+/** Match a CRM contact by email, else by phone (digits compared on the last 9, so +91 / 0 prefixes don't matter). */
+async function findContact(orgId: number, email: string, phone: string | null | undefined) {
+  if (email) {
+    const [c] = await db
+      .select({ id: schema.contacts.id, companyId: schema.contacts.companyId })
+      .from(schema.contacts)
+      .where(and(eq(schema.contacts.orgId, orgId), sql`lower(${schema.contacts.email}) = ${email}`))
+      .limit(1);
+    if (c) return c;
+  }
+  const tail = (phone ?? "").replace(/\D/g, "").slice(-9);
+  if (tail.length < 9) return undefined;
+  const rows = await db
+    .select({ id: schema.contacts.id, companyId: schema.contacts.companyId, phone: schema.contacts.phone })
+    .from(schema.contacts)
+    .where(and(eq(schema.contacts.orgId, orgId), isNotNull(schema.contacts.phone)));
+  return rows.find((r) => (r.phone ?? "").replace(/\D/g, "").slice(-9) === tail);
+}
 
 /**
  * Create a ticket: number, SLA dues from the workspace policy, private token,
@@ -103,11 +131,17 @@ export async function createTicket(orgId: number, input: NewTicket, opts: { user
   const dues = await slaDuesFor(orgId, input.priority, createdAt);
   const email = input.requesterEmail.trim().toLowerCase();
 
-  const [contact] = await db
-    .select({ id: schema.contacts.id, companyId: schema.contacts.companyId })
-    .from(schema.contacts)
-    .where(and(eq(schema.contacts.orgId, orgId), sql`lower(${schema.contacts.email}) = ${email}`))
-    .limit(1);
+  let contact = await findContact(orgId, email, input.requesterPhone);
+  if (!contact && input.autoContact && (email || input.requesterPhone)) {
+    const [org] = await db.select().from(schema.organizations).where(eq(schema.organizations.id, orgId)).limit(1);
+    if (org && orgEntitlements(org).modules.includes("crm")) {
+      const [created] = await db
+        .insert(schema.contacts)
+        .values({ orgId, name: input.requesterName, email: email || null, phone: input.requesterPhone ?? null, lifecycle: "lead", source: input.channel === "chat" ? "website" : "other" })
+        .returning({ id: schema.contacts.id, companyId: schema.contacts.companyId });
+      contact = created;
+    }
+  }
 
   const publicToken = randomBytes(24).toString("base64url");
   const [t] = await db
@@ -128,13 +162,15 @@ export async function createTicket(orgId: number, input: NewTicket, opts: { user
       assigneeId,
       ...dues,
       publicToken,
+      requesterPhone: input.requesterPhone ?? null,
+      channelRef: input.channelRef ?? null,
       createdAt,
       updatedAt: createdAt,
     })
     .returning({ id: schema.tickets.id });
 
   if (input.description) {
-    await db.insert(schema.ticketMessages).values({ orgId, ticketId: t.id, authorType: "requester", body: input.description, internal: false, createdAt });
+    await db.insert(schema.ticketMessages).values({ orgId, ticketId: t.id, authorType: "requester", body: input.description, internal: false, externalId: input.externalId ?? null, createdAt });
   }
   await logActivity(
     { orgId, userId: opts.userId ?? null },

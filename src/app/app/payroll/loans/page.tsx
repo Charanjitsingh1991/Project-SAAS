@@ -7,6 +7,7 @@ import { db, schema } from "@/db";
 import { formatDate, formatMoney, formatPeriod, fromMinor, todayYmd } from "@/lib/format";
 import { requireWorkspace } from "@/lib/tenancy";
 import { closeLoan, createLoan, updateInstallment } from "../extras-actions";
+import { payrollTabs } from "../tabs";
 
 export const metadata: Metadata = { title: "Loans & advances" };
 
@@ -53,11 +54,7 @@ export default async function LoansPage() {
       <PageHeader
         title="Loans & advances"
         description="Disburse salary advances and staff loans; installments are deducted automatically in each payroll run from the first deduction month."
-        tabs={[
-          { href: "/app/payroll", label: "Runs" },
-          { href: "/app/payroll/loans", label: "Loans & advances", active: true },
-          { href: "/app/payroll/settlements", label: "Final settlements" },
-        ]}
+        tabs={payrollTabs(ws.org.country, "loans")}
       />
 
       <div className="mb-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">

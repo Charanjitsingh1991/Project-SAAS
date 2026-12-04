@@ -24,8 +24,11 @@ Audit date: Nov 2026. "✅" = existed before this round, "➕" = added in this r
 ### Integrations and AI
 ➕ Ask AI (`/app/ask`): read-only, role-checked tools over workspace data, with an OpenAI-compatible LLM (Gemini by default) or a built-in rules fallback · ➕ signed outgoing webhooks for Zapier, Make, n8n and custom servers, with retries and a delivery log · ➕ Slack, Microsoft Teams and Google Chat channel alerts · ➕ REST API v1 with scoped API keys and an OpenAPI spec · ➕ iCal feeds for Google, Outlook and Apple Calendar · ➕ Razorpay payment links on invoices, recorded automatically via signed webhook, shareable by email or WhatsApp · ➕ Sign in with Google and Microsoft.
 
+### Completion round (Dec 2026)
+➕ **HRM:** shifts & weekly rosters (late/early/overtime), biometric sync (ZKTeco/eSSL ADMS push, JSON punch API, CSV import), employee surveys with eNPS and anonymity threshold, goals/OKRs · ➕ **Payroll:** India old/new regime choice, investment declarations with proof verification, Form 16 / Form 130 reference copies (Part A from TRACES), UAE ADPF and GCC-national pensions (KSA, Kuwait, Bahrain, Oman, Qatar) · ➕ **Finance:** multi-currency with realized/unrealized FX, group consolidation, e-invoice exports (India IRP JSON 1.1, UAE PINT AE XML) · ➕ **Inventory:** batches/serials with FEFO, barcode scanning & Code 128 labels, BOMs & production orders, vendor portal · ➕ **CRM:** online quote acceptance with e-signature · ➕ **Helpdesk:** inbound email, WhatsApp and live-chat channels · ➕ **Analytics:** scheduled email digests · ➕ installable mobile app (PWA) with offline page.
+
 ### Not built yet
-Abu Dhabi (ADPF) and GCC-national pension schemes · shifts and rosters, biometric device sync · investment declarations and the India old tax regime · official Form 16 (issued via TRACES) · surveys · native mobile apps · multi-currency, manufacturing, consolidation, e-invoicing (IRN/e-way bill).
+Live e-invoice submission (needs a GSP/ASP account; exports are built) · e-way bills · native App Store / Play Store apps (the PWA installs from the browser) · credit-note e-invoices.
 
 ## 2. Module choice and plans
 

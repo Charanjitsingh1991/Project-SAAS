@@ -12,6 +12,8 @@ export type DeductionLine = {
   amount: number;
   /** Ledger system key credited when the run is paid (pf_payable, tds_payable, pt_payable, pension_payable, advances, other_income). */
   account: string;
+  /** UAE pension scheme (gpssa, adpf, gcc_sa …) on pension lines; informational, the ledger uses `account`. */
+  scheme?: string;
 };
 
 export type EmployerLine = {
@@ -20,12 +22,15 @@ export type EmployerLine = {
   amount: number;
   expenseAccount: string; // employer_contrib, gratuity_expense
   liabilityAccount: string; // pf_payable, pension_payable, gratuity_provision
+  scheme?: string;
 };
 
 export type PayslipBreakdown = {
   earnings: EarningLine[];
   deductions: DeductionLine[];
   employer: EmployerLine[];
+  /** UAE pension contribution detail for the monthly scheme report (fils). */
+  pension?: { scheme: string; base: number; employee: number; employer: number };
   /** Human-readable calculation notes shown on the payslip. */
   notes?: string[];
 };

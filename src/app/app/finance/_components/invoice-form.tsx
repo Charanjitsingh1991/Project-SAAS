@@ -6,8 +6,12 @@ import { Card } from "@/components/app/ui";
 import { InvoiceLinesEditor, type EditorLine, type EditorProduct } from "@/components/app/invoice-lines-editor";
 import { countryPack } from "@/lib/countries";
 import type { FormState } from "@/lib/definitions";
+import { CURRENCY_OPTIONS, formatRate } from "@/lib/fx";
 
-export type CustomerOption = { id: number; name: string; taxId: string; address: string; region: string; email: string };
+export type CustomerOption = { id: number; name: string; taxId: string; address: string; region: string; email: string; city?: string; defaultCurrency?: string | null };
+
+/** Last rate used per currency in this workspace (1 unit of currency = rate in the workspace currency). */
+export type RateMap = Record<string, { rate: number; date: string }>;
 
 export type InvoiceFormValues = {
   id?: number;
@@ -16,10 +20,16 @@ export type InvoiceFormValues = {
   customerEmail: string;
   customerGstin: string;
   billingAddress: string;
+  customerCity?: string;
+  customerPincode?: string;
+  customerCountry?: string;
   placeOfSupply: string;
   issueDate: string;
   dueDate: string;
   notes: string;
+  /** Document currency (workspace currency when not foreign) and exchange rate text. */
+  currency?: string;
+  exchangeRate?: string;
   lines: EditorLine[];
 };
 
@@ -28,22 +38,25 @@ export function InvoiceForm({
   values,
   customers,
   products,
-  currency,
+  currency: baseCurrency,
   country,
   cancelHref,
   extra,
   submitLabel,
+  lastRates = {},
 }: {
   action: (state: FormState, formData: FormData) => Promise<FormState>;
   values: InvoiceFormValues;
   customers: CustomerOption[];
   products: EditorProduct[];
+  /** Workspace (base) currency. */
   currency: string;
   country: string;
   cancelHref: string;
   /** Extra cards rendered before the submit button (e.g. a recurring schedule). */
   extra?: React.ReactNode;
   submitLabel?: string;
+  lastRates?: RateMap;
 }) {
   const pack = countryPack(country);
   const [companyId, setCompanyId] = useState(values.companyId ? String(values.companyId) : "");
@@ -51,10 +64,23 @@ export function InvoiceForm({
   const [email, setEmail] = useState(values.customerEmail);
   const [gstin, setGstin] = useState(values.customerGstin);
   const [address, setAddress] = useState(values.billingAddress);
+  const [city, setCity] = useState(values.customerCity ?? "");
+  const [pin, setPin] = useState(values.customerPincode ?? "");
+  const [buyerCountry, setBuyerCountry] = useState(values.customerCountry ?? pack.code);
   const [state, setState] = useState(values.placeOfSupply);
   const [issue, setIssue] = useState(values.issueDate);
   const [due, setDue] = useState(values.dueDate);
   const [notes, setNotes] = useState(values.notes);
+  const [docCurrency, setDocCurrency] = useState(values.currency || baseCurrency);
+  const [rate, setRate] = useState(values.exchangeRate ?? "");
+  const foreign = docCurrency !== baseCurrency;
+
+  const chooseCurrency = (code: string) => {
+    setDocCurrency(code);
+    if (code === baseCurrency) return setRate("");
+    const last = lastRates[code];
+    setRate(last ? formatRate(last.rate) : "");
+  };
 
   const pick = (v: string) => {
     setCompanyId(v);
@@ -64,7 +90,9 @@ export function InvoiceForm({
     setGstin(c.taxId);
     setAddress(c.address);
     setState(c.region);
+    if (c.city) setCity(c.city);
     if (c.email) setEmail(c.email);
+    if (c.defaultCurrency) chooseCurrency(c.defaultCurrency);
   };
 
   return (
@@ -91,6 +119,11 @@ export function InvoiceForm({
             className="[&_input]:uppercase"
           />
           <Textarea label="Billing address" name="billingAddress" value={address} onChange={(e) => setAddress(e.target.value)} />
+          <div className="grid grid-cols-3 gap-3">
+            <Input label="City" name="customerCity" value={city} onChange={(e) => setCity(e.target.value)} />
+            <Input label={pack.code === "IN" ? "PIN code" : "Postcode"} name="customerPincode" inputMode="numeric" value={pin} onChange={(e) => setPin(e.target.value)} />
+            <Input label="Country code" name="customerCountry" maxLength={2} value={buyerCountry} onChange={(e) => setBuyerCountry(e.target.value.toUpperCase())} className="[&_input]:uppercase" />
+          </div>
           <Select
             label={`Place of supply (${pack.regionLabel.toLowerCase()})`}
             name="placeOfSupply"
@@ -104,8 +137,33 @@ export function InvoiceForm({
         </div>
       </Card>
 
+      <Card title="Currency">
+        <div className="grid gap-4 md:grid-cols-2">
+          <Select label="Invoice currency" name="currency" options={CURRENCY_OPTIONS} value={docCurrency} onChange={(e) => chooseCurrency(e.target.value)} />
+          {foreign ? (
+            <Input
+              label={`Exchange rate: 1 ${docCurrency} = ? ${baseCurrency}`}
+              name="exchangeRate"
+              inputMode="decimal"
+              value={rate}
+              onChange={(e) => setRate(e.target.value)}
+              placeholder={lastRates[docCurrency] ? formatRate(lastRates[docCurrency].rate) : "0.00"}
+              required
+            />
+          ) : (
+            <p className="self-end pb-2 text-sm text-ink-soft">Workspace currency ({baseCurrency}): no conversion needed.</p>
+          )}
+        </div>
+        {foreign && (
+          <p className="mt-3 text-xs text-ink-mute">
+            Amounts on the invoice are in {docCurrency}. The ledger, tax returns and reports use {baseCurrency}, converted at this rate when the invoice is sent.
+            {lastRates[docCurrency] && ` Last rate used for ${docCurrency}: ${formatRate(lastRates[docCurrency].rate)} (${lastRates[docCurrency].date}).`}
+          </p>
+        )}
+      </Card>
+
       <Card title="Line items">
-        <InvoiceLinesEditor products={products} initial={values.lines} currency={currency} country={country} />
+        <InvoiceLinesEditor products={products} initial={values.lines} currency={docCurrency} country={country} showHsn={pack.code === "IN"} />
       </Card>
 
       <Card title="Notes">

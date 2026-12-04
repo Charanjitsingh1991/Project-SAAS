@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 import { cancelStockCount, saveStockCount } from "../../actions";
 import { ErrorBanner } from "../../_components/parts";
 import { INVENTORY_TABS } from "../../tabs";
+import { ScanField } from "../../_components/scan";
 import { CompleteCountButton } from "../complete-button";
 import { countSummary, lineVariance } from "../utils";
 
@@ -36,7 +37,7 @@ export default async function StockCountPage({ params, searchParams }: { params:
   const { sc, warehouse } = row;
 
   const lines = await db
-    .select({ line: schema.stockCountLines, name: schema.products.name, sku: schema.products.sku, unit: schema.products.unit, cost: schema.products.costPrice, live: schema.stockLevels.quantity })
+    .select({ line: schema.stockCountLines, name: schema.products.name, sku: schema.products.sku, barcode: schema.products.barcode, unit: schema.products.unit, cost: schema.products.costPrice, live: schema.stockLevels.quantity })
     .from(schema.stockCountLines)
     .innerJoin(schema.products, eq(schema.stockCountLines.productId, schema.products.id))
     .leftJoin(schema.stockLevels, and(eq(schema.stockLevels.productId, schema.stockCountLines.productId), eq(schema.stockLevels.warehouseId, sc.warehouseId)))
@@ -77,7 +78,7 @@ export default async function StockCountPage({ params, searchParams }: { params:
                 </td>
                 <td className="py-2 pr-3 text-right">
                   {open ? (
-                    <input name={`c_${line.id}`} inputMode="decimal" defaultValue={line.countedQty ?? ""} aria-label={`Counted ${name}`} placeholder="—" className={cell} />
+                    <input id={`count-${line.productId}`} name={`c_${line.id}`} inputMode="decimal" defaultValue={line.countedQty ?? ""} aria-label={`Counted ${name}`} placeholder="—" className={cell} />
                   ) : (
                     <span className="tabular-nums">{line.countedQty === null ? "—" : fmtQty(line.countedQty)}</span>
                   )}
@@ -131,8 +132,14 @@ export default async function StockCountPage({ params, searchParams }: { params:
             {drifted && (
               <p className="rounded-xl bg-butter/60 px-3 py-2 text-sm">Stock moved since this count started. On completion, adjustments are posted against the live quantity so the counted figure becomes the new on-hand.</p>
             )}
+            <ScanField
+              items={lines.map((l) => ({ id: l.line.productId, name: l.name, codes: [l.sku, ...(l.barcode ? [l.barcode] : [])] }))}
+              targetPrefix="count-"
+              increment
+              label="Scan to count (each scan adds 1)"
+            />
             {table}
-            <p className="text-xs text-ink-mute">Leave a line blank to skip it — only counted lines are adjusted.</p>
+            <p className="text-xs text-ink-mute">Leave a line blank to skip it — only counted lines are adjusted. Scanning an item adds 1 to its counted quantity.</p>
             <div className="flex flex-wrap gap-2">
               <SubmitButton variant="outline">Save counts</SubmitButton>
               <CompleteCountButton number={sc.number} />

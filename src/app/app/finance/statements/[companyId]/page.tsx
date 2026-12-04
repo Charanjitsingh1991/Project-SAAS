@@ -6,6 +6,7 @@ import { PageHeader, Td, Th } from "@/components/app/ui";
 import { db, schema } from "@/db";
 import { fiscalYearFor } from "@/lib/countries";
 import { AGING_BUCKETS, AGING_LABEL } from "@/lib/finance-utils";
+import { formatRate } from "@/lib/fx";
 import { formatDate, formatMoney, todayYmd } from "@/lib/format";
 import { buildStatement } from "@/lib/statements";
 import { packFor, requireWorkspace } from "@/lib/tenancy";
@@ -146,7 +147,15 @@ export default async function StatementPage({ params, searchParams }: PageProps<
                 <tr key={i}>
                   <Td className="px-2 whitespace-nowrap">{formatDate(r.date)}</Td>
                   <Td className="px-2">{r.ref}</Td>
-                  <Td className="px-2 text-ink-soft">{r.description}</Td>
+                  <Td className="px-2 text-ink-soft">
+                    {r.description}
+                    {r.currency && (
+                      <span className="block text-[11px] text-ink-mute">
+                        {formatMoney(r.docAmount, r.currency)}
+                        {r.rate ? ` @ ${formatRate(r.rate)}` : ""}
+                      </span>
+                    )}
+                  </Td>
                   <Td className="px-2 text-right tabular-nums">{r.debit ? formatMoney(r.debit, cur) : ""}</Td>
                   <Td className="px-2 text-right tabular-nums">{r.credit ? formatMoney(r.credit, cur) : ""}</Td>
                   <Td className="px-2 text-right tabular-nums">{formatMoney(r.balance, cur)}</Td>
@@ -173,6 +182,21 @@ export default async function StatementPage({ params, searchParams }: PageProps<
             </tbody>
           </table>
         </div>
+
+        {Object.keys(st.docBalances).length > 0 && (
+          <section className="border-t border-line py-4 text-sm">
+            <p className="font-mono text-[11px] tracking-widest text-ink-mute uppercase">Closing balance in document currency</p>
+            <p className="mt-1 text-ink-soft">
+              {Object.entries(st.docBalances).map(([code, amt], i) => (
+                <span key={code}>
+                  {i > 0 && " · "}
+                  <span className="font-medium text-ink tabular-nums">{formatMoney(amt, code)}</span>
+                </span>
+              ))}
+              . Balances above are in {cur} at each document&apos;s rate.
+            </p>
+          </section>
+        )}
 
         <section className="border-t border-line pt-6">
           <p className="font-mono text-[11px] tracking-widest text-ink-mute uppercase">Aging of open invoices as of {formatDate(to)}</p>

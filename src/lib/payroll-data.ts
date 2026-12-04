@@ -4,8 +4,10 @@ import { db, schema } from "@/db";
 import { logActivity, type Ctx } from "@/lib/activity";
 import { packOf } from "@/lib/countries";
 import { daysBetween, formatPeriod } from "@/lib/format";
-import { computeIndiaPayslip, daysInPeriod, lopAndPaidDays, type AttendanceInput } from "@/lib/payroll";
+import { computeIndiaPayslip, daysInPeriod, lopAndPaidDays, type AttendanceInput, type PayrollTaxInput } from "@/lib/payroll";
 import { computeUaePayroll, uaeComponents, type UaeComponents } from "@/lib/payroll-ae";
+import { effectivePensionScheme, isGccScheme, workEmirateOf } from "@/lib/payroll-pension-ae";
+import { loadIndiaTaxInputs } from "@/lib/payroll-tax-data";
 import { markPayrollPaid } from "@/lib/posting";
 
 type Employee = typeof schema.employees.$inferSelect;
@@ -142,7 +144,7 @@ function parseComponents(json: string | null): Partial<UaeComponents> | null {
 }
 
 /** Country-dispatched payslip column values (shared shape for India and UAE). */
-export function slipValues(org: Org, e: Employee, dept: string | null, period: string, att: AttendanceInput[], adj: Adjustments, ex: Extras) {
+export function slipValues(org: Org, e: Employee, dept: string | null, period: string, att: AttendanceInput[], adj: Adjustments, ex: Extras, tax?: PayrollTaxInput) {
   const pack = packOf(org);
   const days = lopAndPaidDays({ period, joinDate: e.joinDate, exitDate: e.exitDate, attendance: att });
   const base = {
@@ -164,9 +166,15 @@ export function slipValues(org: Org, e: Employee, dept: string | null, period: s
   if (pack.payroll.engine === "AE") {
     const periodEnd = e.exitDate && e.exitDate < lastDay(period) ? e.exitDate : lastDay(period);
     const periodStart = e.joinDate > `${period}-01` ? e.joinDate : `${period}-01`;
+    const scheme = effectivePensionScheme(e.pensionScheme, { nationality: e.nationality, workEmirate: workEmirateOf(e.workLocation, org.state, pack.regions) });
     const r = computeUaePayroll({
       components: uaeComponents(e.annualCtc, parseComponents(e.salaryComponents), pack.payroll.defaultSplit),
       uaeNational: e.nationality === "AE",
+      pensionScheme: scheme,
+      joinDate: e.joinDate,
+      period,
+      // GCC nationals under their home scheme have no UAE gratuity; a UAE national never accrues one.
+      gratuityEligible: e.nationality !== "AE" && !isGccScheme(scheme),
       daysInMonth: days.daysInMonth,
       paidDays: days.paidDays,
       serviceDaysAtPeriodEnd: Math.max(0, daysBetween(e.joinDate, periodEnd) + 1),
@@ -211,6 +219,7 @@ export function slipValues(org: Org, e: Employee, dept: string | null, period: s
     otherDeductions: adj.otherDeductions,
     reimbursements: ex.reimbursements,
     loanDeduction: ex.loanDeduction,
+    tax,
   });
   return {
     ...base,
@@ -261,11 +270,12 @@ async function buildSlips(ctx: Ctx, runId: number, period: string, adjFor: (empl
   const ids = emps.map((x) => x.e.id);
   const att = await attendanceByEmployee(ctx.orgId, period, ids);
   const extras = await extrasByEmployee(ctx.orgId, period, ids);
+  const taxInputs = packOf(org).payroll.engine === "IN" ? await loadIndiaTaxInputs(ctx.orgId, period, emps.map((x) => ({ id: x.e.id, dob: x.e.dob, joinDate: x.e.joinDate })), runId) : new Map<number, PayrollTaxInput>();
   for (const x of emps) {
     const ex = extras.get(x.e.id) ?? NO_EXTRAS;
     const [slip] = await db
       .insert(schema.payslips)
-      .values({ orgId: ctx.orgId, runId, ...slipValues(org, x.e, x.dept, period, att.get(x.e.id) ?? [], adjFor(x.e.id), ex) })
+      .values({ orgId: ctx.orgId, runId, ...slipValues(org, x.e, x.dept, period, att.get(x.e.id) ?? [], adjFor(x.e.id), ex, taxInputs.get(x.e.id)) })
       .returning({ id: schema.payslips.id });
     if (ex.claimIds.length) {
       await db.update(schema.expenseClaims).set({ payslipId: slip.id }).where(inArray(schema.expenseClaims.id, ex.claimIds));
@@ -349,7 +359,8 @@ export async function adjustPayslip(ctx: Ctx, payslipId: number, adj: Adjustment
   const att = await attendanceByEmployee(ctx.orgId, run.period, [emp.id]);
   // Keep the claims and loan recovery already on this slip.
   const ex: Extras = { reimbursements: slip.reimbursements, claimIds: [], loanDeduction: slip.loanDeduction };
-  const v = slipValues(org, emp, slip.department, run.period, att.get(emp.id) ?? [], adj, ex);
+  const taxInputs = packOf(org).payroll.engine === "IN" ? await loadIndiaTaxInputs(ctx.orgId, run.period, [{ id: emp.id, dob: emp.dob, joinDate: emp.joinDate }], run.id) : new Map<number, PayrollTaxInput>();
+  const v = slipValues(org, emp, slip.department, run.period, att.get(emp.id) ?? [], adj, ex, taxInputs.get(emp.id));
   await db.update(schema.payslips).set(v).where(eq(schema.payslips.id, slip.id));
   await recomputeRunTotals(ctx, run.id);
   await logActivity(ctx, {

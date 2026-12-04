@@ -94,7 +94,7 @@ export default async function FinancePage() {
                       </Link>
                     </Td>
                     <Td>{i.customerName}</Td>
-                    <Td className="text-right tabular-nums">{formatMoney(i.total, cur)}</Td>
+                    <Td className="text-right tabular-nums">{formatMoney(i.total, i.currency ?? cur)}</Td>
                     <Td>
                       <StatusBadge value={invoiceDisplayStatus(i, today)} />
                     </Td>
@@ -134,7 +134,7 @@ export default async function FinancePage() {
                           </span>
                         )}
                       </Td>
-                      <Td className="text-right tabular-nums">{formatMoney(e.total, cur)}</Td>
+                      <Td className="text-right tabular-nums">{formatMoney(e.total, e.currency ?? cur)}</Td>
                     </tr>
                   );
                 })}

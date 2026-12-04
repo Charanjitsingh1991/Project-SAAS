@@ -6,6 +6,9 @@ import type { Ctx } from "@/lib/activity";
 import { logActivity } from "@/lib/activity";
 import { packOf, type CountryCode } from "@/lib/countries";
 import { addDaysYmd, todayYmd } from "@/lib/format";
+import { newSigningToken } from "@/lib/quote-sign";
+import { quoteDocumentHash } from "@/lib/quote-signing";
+import { computeQuoteLines } from "@/lib/quotes";
 import { onDealWon } from "@/lib/posting";
 
 type Source = "website" | "referral" | "outbound" | "event" | "partner" | "other";
@@ -266,4 +269,84 @@ export async function seedCrm(ctx: Ctx): Promise<void> {
       createdAt: ago(createdAgo),
     });
   }
+
+  await seedQuotes(ctx, code, dealValue, [
+    { deal: dealIds[9], company: companyIds[DEALS[9].company], contact: contactIds[DEALS[9].contact], state: "accepted" },
+    { deal: dealIds[10], company: companyIds[DEALS[10].company], contact: contactIds[DEALS[10].contact], state: "declined" },
+    { deal: dealIds[6], company: companyIds[DEALS[6].company], contact: contactIds[DEALS[6].contact], state: "sent" },
+  ]);
+}
+
+/** Demo quotes: one signed online, one declined with a reason, one waiting for the customer's signature. */
+async function seedQuotes(
+  ctx: Ctx,
+  code: CountryCode,
+  dealValue: (n: number) => number,
+  specs: { deal: number; company: number; contact: number; state: "accepted" | "declined" | "sent" }[],
+) {
+  const orgId = ctx.orgId;
+  const pack = packOf({ country: code });
+  const taxCode = (pack.tax.rates.find((r) => r.kind === "standard") ?? pack.tax.rates[0]).code;
+  const today = todayYmd();
+  const SIGNATURE = "M 40 130 L 52 96 66 70 80 104 92 138 108 92 124 60 140 112 156 140 176 88 198 70 216 116 236 134 262 96 288 82 310 128 340 118 372 90";
+
+  for (const [i, s] of specs.entries()) {
+    const [company] = await db.select().from(schema.companies).where(eq(schema.companies.id, s.company)).limit(1);
+    const [contact] = await db.select().from(schema.contacts).where(eq(schema.contacts.id, s.contact)).limit(1);
+    const computed = computeQuoteLines(pack.tax.rates, [
+      { description: "Implementation and onboarding", quantity: 1, unitPrice: dealValue(0.6 + i * 0.1), discountPercent: 0, taxCode },
+      { description: "Annual platform subscription", quantity: 1, unitPrice: dealValue(0.9 + i * 0.2), discountPercent: i === 1 ? 10 : 0, taxCode },
+      { description: "Priority support (12 months)", quantity: 12, unitPrice: dealValue(0.02), discountPercent: 0, taxCode },
+    ]);
+    const number = `QT-${String(i + 1).padStart(4, "0")}`;
+    const issueDate = addDaysYmd(today, -(20 - i * 4));
+    const q = {
+      number,
+      customerName: company.name,
+      issueDate,
+      validUntil: addDaysYmd(today, 14 + i * 3),
+      subtotal: computed.subtotal,
+      taxTotal: computed.taxTotal,
+      total: computed.total,
+      terms: "Payment: 50% on acceptance, balance on go-live. Prices are valid until the date shown.",
+    };
+    const [row] = await db
+      .insert(schema.quotes)
+      .values({ orgId, ...q, dealId: s.deal, companyId: s.company, contactId: s.contact, customerEmail: contact.email, placeOfSupply: company.state, status: s.state, createdAt: ago(20 - i * 4) })
+      .returning({ id: schema.quotes.id });
+    await db.insert(schema.quoteLines).values(
+      computed.lines.map((l) => ({ orgId, quoteId: row.id, description: l.description, quantity: l.quantity, unitPrice: l.unitPrice, discountPercent: l.discountPercent, taxRate: l.taxRate, taxCode: l.taxCode, amount: l.amount, taxAmount: l.taxAmount, sortOrder: l.sortOrder })),
+    );
+    await logActivity(ctx, { module: "crm", entityType: "quote", entityId: row.id, action: "created", summary: `Created quote ${number} for ${company.name}` });
+
+    const sentAt = ago(19 - i * 4);
+    const [req] = await db
+      .insert(schema.quoteSignatureRequests)
+      .values({ orgId, quoteId: row.id, token: newSigningToken(), signerEmail: contact.email ?? "customer@example.com", sentById: ctx.userId, emailSent: true, viewedAt: s.state === "sent" ? null : new Date(sentAt.getTime() + 3_600_000), createdAt: sentAt })
+      .returning({ id: schema.quoteSignatureRequests.id });
+    await logActivity(ctx, { module: "crm", entityType: "quote", entityId: row.id, action: "sent_for_signature", summary: `Quote ${number} sent for signature to ${contact.email}` });
+    if (s.state === "sent") continue;
+
+    const accepted = s.state === "accepted";
+    await db.insert(schema.quoteSignatures).values({
+      orgId,
+      quoteId: row.id,
+      requestId: req.id,
+      decision: s.state,
+      signerName: contact.name,
+      signerEmail: contact.email ?? "customer@example.com",
+      signaturePath: accepted ? SIGNATURE : null,
+      declineReason: accepted ? null : "Budget is frozen until next quarter and a competing offer was cheaper.",
+      consent: accepted,
+      ip: accepted ? "203.0.113.24" : "198.51.100.7",
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+      documentHash: quoteDocumentHash(q, computed.lines),
+      createdAt: new Date(sentAt.getTime() + 26 * 3_600_000),
+    });
+    await logActivity(ctx, { module: "crm", entityType: "quote", entityId: row.id, action: accepted ? "signed" : "declined_online", summary: `Quote ${number} ${accepted ? "accepted" : "declined"} online by ${contact.name}` });
+  }
+  await db
+    .insert(schema.sequences)
+    .values({ orgId, key: "quote", next: specs.length + 1 })
+    .onConflictDoUpdate({ target: [schema.sequences.orgId, schema.sequences.key], set: { next: specs.length + 1 } });
 }

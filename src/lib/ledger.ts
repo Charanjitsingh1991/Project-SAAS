@@ -12,10 +12,19 @@ async function countryOfOrg(orgId: number) {
 /** Create the country's default chart of accounts for a workspace (idempotent; adds missing accounts only). */
 export async function ensureChartOfAccounts(orgId: number) {
   const defs = accountsForCountry(await countryOfOrg(orgId));
-  await db
-    .insert(schema.accounts)
-    .values(defs.map((a) => ({ orgId, code: a.code, name: a.name, type: a.type, systemKey: a.key })))
-    .onConflictDoNothing();
+  const existing = await db.select({ code: schema.accounts.code, key: schema.accounts.systemKey }).from(schema.accounts).where(eq(schema.accounts.orgId, orgId));
+  const haveKey = new Set(existing.map((a) => a.key));
+  const usedCodes = new Set(existing.map((a) => a.code));
+  const missing = defs.filter((a) => !haveKey.has(a.key));
+  if (!missing.length) return;
+  // A custom account may already use a default code; give the system account the next free one so its key still exists.
+  const rows = missing.map((a) => {
+    let code = a.code;
+    while (usedCodes.has(code)) code = String(Number(code) + 1);
+    usedCodes.add(code);
+    return { orgId, code, name: a.name, type: a.type, systemKey: a.key };
+  });
+  await db.insert(schema.accounts).values(rows).onConflictDoNothing();
 }
 
 /** Map of system key → account id for a workspace. Creates the chart if missing. */
@@ -72,6 +81,26 @@ export async function postJournal(
     .insert(schema.journalLines)
     .values(lines.map((l) => ({ orgId: ctx.orgId, entryId: je.id, accountId: l.accountId!, debit: l.debit, credit: l.credit })));
   return je.id;
+}
+
+/** Cancel specific entries with mirror-image entries on each entry's own date (keeps both periods whole). */
+export async function mirrorEntries(ctx: Ctx, entryIds: number[], memo: string, sourceId: number) {
+  if (!entryIds.length) return;
+  const entries = await db
+    .select()
+    .from(schema.journalEntries)
+    .where(and(eq(schema.journalEntries.orgId, ctx.orgId), inArray(schema.journalEntries.id, entryIds)));
+  for (const e of entries) {
+    const lines = await db.select().from(schema.journalLines).where(eq(schema.journalLines.entryId, e.id));
+    await postJournal(ctx, {
+      date: e.date,
+      memo,
+      sourceType: "reversal",
+      sourceId,
+      lines: lines.map((l) => ({ accountId: l.accountId, debit: l.credit, credit: l.debit })),
+    });
+    await db.update(schema.journalEntries).set({ reversed: true }).where(eq(schema.journalEntries.id, e.id));
+  }
 }
 
 /** Reverse every (not yet reversed) entry for a source with mirror-image entries dated `date`. */
